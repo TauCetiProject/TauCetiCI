@@ -609,6 +609,23 @@ test("sealing fields reject untyped flags and invalid thresholds before committi
   assert.equal((await r.send(frame)).committed, true);
 });
 
+test("staging switches survive ingestion and public publication, and reject non-booleans", async (t) => {
+  const r = runtime(t);
+  const flags = ["parallel_check_enabled", "early_staging_enabled", "attested_landing_enabled"];
+  for (const flag of flags)
+    for (const value of [1, "true", null]) {
+      const frame = r.next(1);
+      frame.metadata.settings[flag] = value;
+      await r.send(frame, 400);
+    }
+  const frame = r.next(1);
+  flags.forEach((flag, i) => (frame.metadata.settings[flag] = i !== 1));
+  assert.equal((await r.send(frame)).committed, true);
+  await r.flush();
+  const settings = r.object(r.manifest().domains.queue).settings;
+  assert.deepEqual(flags.map((flag) => settings[flag]), [true, false, true]);
+});
+
 const boundTask = (extra = {}) => ({
   collection: "tasks",
   id: "7",
