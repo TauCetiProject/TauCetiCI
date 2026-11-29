@@ -454,10 +454,21 @@ export function metadata(value: any, repositories: string[]) {
   }
   object(
     value.settings,
-    "repair_concurrency stall_interval_seconds open_batch_limit sealed_successor_min_members prepare_min_members prepare_quiet_seconds prepare_open_batches pre_rebase_enabled prepare_pre_rebased",
+    "repair_concurrency stall_interval_seconds open_batch_limit sealed_successor_min_members prepare_min_members prepare_quiet_seconds prepare_open_batches pre_rebase_enabled prepare_pre_rebased parallel_check_enabled early_staging_enabled attested_landing_enabled",
   );
   if (Object.hasOwn(value.settings, "sealed_successor_min_members"))
     integer(value.settings.sealed_successor_min_members);
+  // Staging switches the queue publishes since 24 Nov. Older publishers omit them.
+  for (const flag of [
+    "parallel_check_enabled",
+    "early_staging_enabled",
+    "attested_landing_enabled",
+  ])
+    if (
+      Object.hasOwn(value.settings, flag) &&
+      typeof value.settings[flag] !== "boolean"
+    )
+      throw new Error("Invalid staging flag");
   for (const setting of Object.values(value.settings))
     if (typeof setting !== "boolean") integer(setting);
   list(value.claims, 1000);
