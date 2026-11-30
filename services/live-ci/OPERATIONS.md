@@ -81,7 +81,9 @@ per-object allowlists. A field that is not listed, at any nesting level, is drop
 before anything is stored, so it never reaches SQLite, R2 or the public API; the rest
 of the observation commits. A publisher that adds a field therefore cannot freeze a
 public domain. Malformed JSON, a listed field with the wrong type or value, a missing
-required field and oversized frames or lists are still rejected with HTTP 400.
+required field and oversized frames or lists are still rejected with HTTP 400. Known
+fields are checked whenever they are supplied, also on an `unavailable` task progress or
+worker observation, which only relaxes which fields are required.
 
 For each manifest domain (`queue`, `history`, `hosts`, and `jobs` for progress) the
 receiver records the dropped field paths, never their values: per path, how many

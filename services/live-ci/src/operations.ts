@@ -260,14 +260,14 @@ export class Operations {
   private recordDropped(domain: Domain, paths: string[]) {
     if (!paths.length) return;
     const at = new Date(now() * 1000).toISOString(),
-      old = this.get("dropped_fields/" + domain),
-      horizon = (now() - 7 * 86400) * 1000,
-      kept: Record<string, { count: number; at: string }> = {};
-    for (const [path, entry] of Object.entries<any>(old?.paths || {}))
-      if (Date.parse(entry.at) >= horizon) kept[path] = entry;
+      old = this.droppedRecord(domain),
+      // A Map, so a field literally named __proto__ is kept like any other.
+      kept = new Map<string, { count: number; at: string }>(
+        Object.entries<any>(old?.paths || {}),
+      );
     for (const path of paths)
-      kept[path] = { count: (kept[path]?.count || 0) + 1, at };
-    const recent = Object.entries(kept)
+      kept.set(path, { count: (kept.get(path)?.count || 0) + 1, at });
+    const recent = [...kept]
       .sort(([, a], [, b]) => Date.parse(b.at) - Date.parse(a.at))
       .slice(0, 50);
     this.set("dropped_fields/" + domain, {
@@ -276,10 +276,21 @@ export class Operations {
       paths: Object.fromEntries(recent.sort(([a], [b]) => (a < b ? -1 : 1))),
     });
   }
+  /** A domain's dropped-field record without paths unseen for a week; none if all are. */
+  private droppedRecord(domain: Domain) {
+    const value = this.get("dropped_fields/" + domain),
+      horizon = (now() - 7 * 86400) * 1000,
+      paths = Object.entries<any>(value?.paths || {}).filter(
+        ([, entry]) => Date.parse(entry.at) >= horizon,
+      );
+    return paths.length
+      ? { ...value, paths: Object.fromEntries(paths) }
+      : undefined;
+  }
   private droppedFields() {
     return Object.fromEntries(
       DOMAINS.flatMap((kind) => {
-        const value = this.get("dropped_fields/" + kind);
+        const value = this.droppedRecord(kind);
         return value ? [[kind, value]] : [];
       }),
     );
@@ -2987,7 +2998,8 @@ export class Operations {
       try {
         result = this.ctx.storage.transactionSync(() => {
           const staged = this.stage(frame, fingerprint);
-          this.recordDropped("queue", dropped);
+          // Only a frame the receiver staged or committed counts as an accepted observation.
+          if (!staged.status) this.recordDropped("queue", dropped);
           return staged;
         });
       } catch (error) {

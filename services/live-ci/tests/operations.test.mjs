@@ -1009,6 +1009,71 @@ test("unlisted top-level, nested and array-element fields are dropped before sto
   assert.equal(later.paths["private_top"].count, 1);
 });
 
+test("empty, __proto__ and deeply nested unlisted fields, and unavailable observations, are sanitized too", async (t) => {
+  const r = runtime(t),
+    frame = structuredClone(seed),
+    member = frame.changes.find((c) => c.collection === "members").value;
+  member[""] = "PRIVATE_EMPTY";
+  frame.changes.push({
+    collection: "tasks",
+    id: "77",
+    value: {
+      ...boundTask().value,
+      id: "77",
+      progress: {
+        coverage: "unavailable",
+        observed_at: null,
+        cost: {
+          recorded_usd: 0,
+          recorded_attempts: 0,
+          unknown_attempts: 0,
+          coverage: "recorded_subtotal_only",
+          private_token: "PRIVATE_COST",
+        },
+      },
+    },
+  });
+  frame.metadata.workers.push({
+    id: "worker-9",
+    coverage: "unavailable",
+    observed_at: null,
+    tasks: { private_token: "PRIVATE_TASKS" },
+  });
+  // A listed field on an unavailable observation is still type-checked.
+  await r.send(structuredClone(frame), 400);
+  frame.metadata.workers.at(-1).tasks = 3;
+  // An unlisted subtree deeper than a recursive walk could follow is dropped without traversal.
+  let deep = { leaf: "PRIVATE_DEEP" };
+  for (let i = 0; i < 3500; i++) deep = { deep };
+  frame.metadata.deep = deep;
+  const body = JSON.stringify(frame).replace('"metadata":{', '"metadata":{"__proto__":"PRIVATE_PROTO",');
+  const response = await r.operations.fetch(
+    new Request("https://internal/queue", { method: "POST", body }),
+  );
+  assert.equal(response.status, 200, await response.clone().text());
+  assert.equal(r.stored().includes("PRIVATE"), false);
+  const queue = (await (await r.request("/health")).json()).dropped_fields.queue;
+  assert.deepEqual(Object.keys(queue.paths), [
+    "members[].<nonstandard>",
+    "metadata.__proto__",
+    "metadata.deep",
+    "tasks[].progress.cost.private_token",
+  ]);
+  await r.flush();
+  assert.equal(r.stored().includes("PRIVATE"), false);
+  // A frame the receiver refuses (another source) is not an accepted observation.
+  const other = structuredClone(seed);
+  other.source.id = crypto.randomUUID();
+  other.private_top = "x";
+  await r.send(other, 409);
+  const after = (await (await r.request("/health")).json()).dropped_fields.queue;
+  assert.equal(after.count, 1);
+  assert.equal("private_top" in after.paths, false);
+  // Paths unseen for a week are no longer reported, even with no newer drop.
+  r.advance(8 * 86400 * 1000);
+  assert.deepEqual((await (await r.request("/health")).json()).dropped_fields, {});
+});
+
 test("hosts, history and progress drop unlisted fields by domain", async (t) => {
   const r = runtime(t),
     machine = "b".repeat(32);

@@ -108,13 +108,16 @@ let dropped: Set<string> | undefined;
 function segment(name: string) {
   return /^[A-Za-z0-9_-]{1,64}$/.test(name) ? name : "<nonstandard>";
 }
+/**
+ * Names `value` (and, for an array, its elements) for dropped-path reports. Paths are assigned
+ * as validation descends into retained fields, so a dropped subtree is never traversed.
+ */
 function label(value: any, path: string) {
   if (!value || typeof value !== "object" || !paths) return;
   paths.set(value, path);
-  if (Array.isArray(value)) for (const item of value) label(item, path + "[]");
-  else
-    for (const [key, item] of Object.entries(value))
-      label(item, path ? path + "." + segment(key) : segment(key));
+  if (Array.isArray(value))
+    for (const item of value)
+      if (item && typeof item === "object") paths.set(item, path + "[]");
 }
 /**
  * Runs `validate` on `value`, recording the path (never the value) of every unlisted field it
@@ -145,17 +148,17 @@ export function object(
 ): asserts value is Record<string, any> {
   if (!value || typeof value !== "object" || Array.isArray(value))
     throw new Error("Expected object");
-  const names = new Set(allowed.split(" "));
-  for (const key of Object.keys(value))
-    if (!names.has(key)) {
+  const names = new Set(allowed.split(" ").filter(Boolean)),
+    base = paths?.get(value);
+  for (const key of Object.keys(value)) {
+    const path = base ? base + "." + segment(key) : segment(key);
+    if (names.has(key)) label(value[key], path);
+    else {
       delete value[key];
-      if (dropped && dropped.size < DROPPED_PATH_LIMIT) {
-        const base = paths?.get(value);
-        dropped.add(
-          (base ? base + "." + segment(key) : segment(key)).slice(0, 300),
-        );
-      }
+      if (dropped && dropped.size < DROPPED_PATH_LIMIT)
+        dropped.add(path.slice(0, 300));
     }
+  }
 }
 export function integer(value: any, min = 0, max = Number.MAX_SAFE_INTEGER) {
   if (!Number.isSafeInteger(value) || value < min || value > max)
@@ -316,8 +319,12 @@ export function record(
       stamp(item.observed_at);
       if (item.models_truncated !== undefined && typeof item.models_truncated !== "boolean")
         throw new Error("Invalid model coverage");
-      if (item.coverage === "observed") {
-        string(item.state, 40);
+      // Coverage decides which fields are required, not which supplied ones are checked: an
+      // unavailable observation's known fields are validated (and their objects sanitized) too.
+      const observed = item.coverage === "observed",
+        has = (k: string) => observed || item[k] !== undefined;
+      {
+        if (has("state")) string(item.state, 40);
         if (item.build !== undefined) {
           const b = item.build;
           object(b, "stage completed_tasks total_tasks sampled_at log_updated_at last_progress_at");
@@ -333,14 +340,19 @@ export function record(
             throw new Error("Missing task build observation time");
         }
         if (
+          has("seconds") &&
           item.seconds !== null &&
           (!Number.isFinite(item.seconds) || item.seconds < 0)
         )
           throw new Error("Invalid duration");
-        list(item.providers, 10);
-        item.providers.forEach((v: any) => string(v, 100));
-        list(item.models, 100);
-        item.models.forEach((v: any) => string(v, 100));
+        if (has("providers")) {
+          list(item.providers, 10);
+          item.providers.forEach((v: any) => string(v, 100));
+        }
+        if (has("models")) {
+          list(item.models, 100);
+          item.models.forEach((v: any) => string(v, 100));
+        }
         if (item.usage !== undefined) {
           object(
             item.usage,
@@ -354,19 +366,21 @@ export function record(
             integer(row.unknown_attempts);
           }
         }
-        object(
-          item.cost,
-          "recorded_usd recorded_attempts unknown_attempts coverage",
-        );
-        if (item.cost.coverage !== "recorded_subtotal_only")
-          throw new Error("Invalid cost coverage");
-        for (const k of [
-          "recorded_usd",
-          "recorded_attempts",
-          "unknown_attempts",
-        ])
-          if (!Number.isFinite(item.cost[k]) || item.cost[k] < 0)
-            throw new Error("Invalid recorded cost");
+        if (has("cost")) {
+          object(
+            item.cost,
+            "recorded_usd recorded_attempts unknown_attempts coverage",
+          );
+          if (item.cost.coverage !== "recorded_subtotal_only")
+            throw new Error("Invalid cost coverage");
+          for (const k of [
+            "recorded_usd",
+            "recorded_attempts",
+            "unknown_attempts",
+          ])
+            if (!Number.isFinite(item.cost[k]) || item.cost[k] < 0)
+              throw new Error("Invalid recorded cost");
+        }
       }
     } else if (key === "task_binding") taskBinding(item);
     else if (key === "identity_coverage") {
@@ -544,12 +558,13 @@ export function metadata(value: any, repositories: string[]) {
     if (!["observed", "unavailable"].includes(worker.coverage))
       throw new Error("Invalid worker coverage");
     stamp(worker.observed_at);
-    if (worker.coverage === "observed") {
-      string(worker.state, 40);
-      stamp(worker.started_at);
-      if (worker.tasks !== null) integer(worker.tasks);
-      if (worker.errors !== null) integer(worker.errors);
-    }
+    // An unavailable worker need not report these, but any it does report are checked.
+    const has = (k: string) =>
+      worker.coverage === "observed" || worker[k] !== undefined;
+    if (has("state")) string(worker.state, 40);
+    if (has("started_at")) stamp(worker.started_at);
+    if (has("tasks") && worker.tasks !== null) integer(worker.tasks);
+    if (has("errors") && worker.errors !== null) integer(worker.errors);
   }
   // History is a separately versioned public projection, implemented with its
   // own allowlist rather than accepting raw pilot snapshots or outcome files.
