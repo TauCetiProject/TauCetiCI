@@ -156,10 +156,20 @@ function runtime(t) {
     value.metadata.observed_at = new Date(clock).toISOString();
     return value;
   };
+  // Everything persisted: every SQLite row and every R2 object.
+  const stored = () =>
+    JSON.stringify([
+      database
+        .prepare("SELECT name FROM sqlite_master WHERE type='table'")
+        .all()
+        .map(({ name }) => database.prepare(`SELECT * FROM "${name}"`).all()),
+      [...objects],
+    ]);
   return {
     database,
     objects,
     writes,
+    stored,
     ctx,
     operations,
     background,
@@ -694,14 +704,12 @@ test("dispatch metadata and task bindings reject untyped or unqualified values b
     await r.send(frame, 400);
   }
   for (const extra of [
-    { task_binding: { ...binding, secret: "x" } },
     { task_binding: { ...binding, source: binding.execution, execution: binding.source } },
     { task_binding: { ...binding, policy_digest: "nothex" } },
     { task_binding: binding, identity_coverage: "invalid" },
     { task_binding: null, identity_coverage: "observed" },
     { task_binding: "binding" },
     { task_binding: { ...mixedBinding, github: mixedBinding.forgejo, forgejo: mixedBinding.github } },
-    { task_binding: { ...mixedBinding, queue_epoch: mixedBinding.epoch } },
     { task_binding: { ...mixedBinding, epoch: "short" } },
   ]) {
     const frame = r.next(1);
@@ -755,9 +763,6 @@ test("repair build observations retain numeric progress separately from phase ag
   await r.send(invalidCoverage, 400);
   for (const change of [
     (b) => {
-      b.private_log = "PRIVATE";
-    },
-    (b) => {
       b.completed_tasks = 60358;
     },
     (b) => {
@@ -783,7 +788,11 @@ test("repair build observations retain numeric progress separately from phase ag
   const unavailable = structuredClone(frame);
   unavailable.changes.at(-1).value.progress.coverage = "unavailable";
   await r.send(unavailable, 400);
-  await r.send(frame);
+  // A private log field is dropped, never stored, and the rest of the frame commits.
+  const withLog = structuredClone(frame);
+  withLog.changes.at(-1).value.progress.build.private_log = "PRIVATE";
+  await r.send(withLog);
+  assert.equal(r.stored().includes("PRIVATE"), false);
   await r.flush();
   const queue = r.object(r.manifest().domains.queue);
   assert.deepEqual(
@@ -871,12 +880,9 @@ test("one sequence cannot mix different snapshots or duplicate changed identitie
   );
 });
 
-test("unknown private fields, malformed identities and arbitrary links are rejected before persistence", async (t) => {
+test("malformed identities, invalid known fields and arbitrary links are rejected before persistence", async (t) => {
   const r = runtime(t),
     mutations = [
-      (f) => {
-        f.changes[0].value.token = "PRIVATE_TOKEN";
-      },
       (f) => {
         f.metadata.workers.push({
           id: "w",
@@ -886,7 +892,18 @@ test("unknown private fields, malformed identities and arbitrary links are rejec
         });
       },
       (f) => {
+        // An unlisted field does not excuse an invalid listed one.
         f.metadata.service.environment = { SECRET: "PRIVATE" };
+        f.metadata.service.mode = "PRIVATE";
+      },
+      (f) => {
+        f.changes[0].value.version = "1";
+      },
+      (f) => {
+        f.metadata.settings.repair_concurrency = "PRIVATE";
+      },
+      (f) => {
+        f.changes = Array.from({ length: 501 }, () => f.changes[0]);
       },
       (f) => {
         f.changes.find((c) => c.collection === "members").value.pr_url =
@@ -908,6 +925,16 @@ test("unknown private fields, malformed identities and arbitrary links are rejec
     mutate(value);
     await r.send(value, 400);
   }
+  const malformed = await r.operations.fetch(
+    new Request("https://internal/queue", { method: "POST", body: "{not json" }),
+  );
+  assert.equal(malformed.status, 400);
+  assert.equal(r.stored().includes("PRIVATE"), false);
+  assert.deepEqual(
+    (await (await r.request("/health")).json()).dropped_fields,
+    {},
+    "a rejected frame records no dropped fields",
+  );
   assert.equal(
     r.database.prepare("SELECT COUNT(*) count FROM ops_frames").get().count,
     0,
@@ -917,6 +944,125 @@ test("unknown private fields, malformed identities and arbitrary links are rejec
     0,
   );
   assert.equal(r.objects.size, 0);
+});
+
+test("unlisted top-level, nested and array-element fields are dropped before storage and the frame commits", async (t) => {
+  const r = runtime(t),
+    frame = structuredClone(seed),
+    member = frame.changes.find((c) => c.collection === "members").value,
+    attempt = frame.changes.find((c) => c.collection === "attempts").value;
+  frame.private_top = "PRIVATE_TOP";
+  frame.metadata.private_meta = "PRIVATE_META";
+  frame.metadata.settings.future_flag = "PRIVATE_SETTING";
+  frame.metadata.service.environment = { SECRET: "PRIVATE_ENV" };
+  frame.source.host = "PRIVATE_HOST";
+  member.token = "PRIVATE_TOKEN";
+  frame.changes[0].private_change = "PRIVATE_CHANGE";
+  frame.metadata.workers.push({
+    id: "queue-worker-0123456789ab",
+    coverage: "unavailable",
+    observed_at: null,
+    root: "/PRIVATE/home",
+  });
+  attempt.phases = [
+    { name: "build", status: "success", started_at: null, completed_at: null, log: "PRIVATE_LOG" },
+  ];
+  frame.metadata["odd name"] = "PRIVATE_ODD";
+  assert.equal((await r.send(frame)).committed, true);
+  assert.equal(r.stored().includes("PRIVATE"), false);
+  const health = await (await r.request("/health")).json();
+  const queue = health.dropped_fields.queue;
+  assert.deepEqual(Object.keys(queue.paths), [
+    "attempts[].phases[].log",
+    "changes[].private_change",
+    "members[].token",
+    "metadata.<nonstandard>",
+    "metadata.private_meta",
+    "metadata.service.environment",
+    "metadata.settings.future_flag",
+    "metadata.workers[].root",
+    "private_top",
+    "source.host",
+  ]);
+  assert.equal(queue.count, 1);
+  assert.ok(Object.values(queue.paths).every((p) => p.count === 1 && p.at === queue.at));
+  assert.equal(JSON.stringify(health.dropped_fields).includes("PRIVATE"), false);
+  await r.flush();
+  assert.equal(r.stored().includes("PRIVATE"), false);
+  // Known fields beside the dropped ones are kept and published.
+  const published = r.object(r.manifest().domains.queue);
+  assert.equal(published.settings.repair_concurrency, seed.metadata.settings.repair_concurrency);
+  assert.equal("future_flag" in published.settings, false);
+  assert.ok(published.workers.some((w) => w.id === "queue-worker-0123456789ab" && !("root" in w)));
+  assert.equal(JSON.stringify([...r.objects.values()]).includes("token"), false);
+  // A later frame with the same drop counts again; a clean one leaves the record alone.
+  const again = r.next(2);
+  again.base = { epoch: 1, sequence: 1 };
+  again.metadata.settings.future_flag = true;
+  await r.send(again);
+  const clean = r.next(3);
+  clean.base = { epoch: 1, sequence: 2 };
+  await r.send(clean);
+  const later = (await (await r.request("/health")).json()).dropped_fields.queue;
+  assert.equal(later.count, 2);
+  assert.equal(later.paths["metadata.settings.future_flag"].count, 2);
+  assert.equal(later.paths["private_top"].count, 1);
+});
+
+test("hosts, history and progress drop unlisted fields by domain", async (t) => {
+  const r = runtime(t),
+    machine = "b".repeat(32);
+  globalThis.__operationsTestEnv.OPERATIONS_PUBLIC_HOSTS = JSON.stringify([
+    { machine_id: machine, alias: "yael" },
+  ]);
+  const host = observedHost(machine);
+  host.worker_memory.cgroup = "/PRIVATE/cgroup";
+  host.environment = { TOKEN: "PRIVATE" };
+  host.admission.private_command = "PRIVATE";
+  const hosts = {
+    schema: "tauceti.operations.hosts-update/v1",
+    source: seed.source,
+    observed_at: new Date(Date.now()).toISOString(),
+    hosts: [host],
+  };
+  assert.equal((await r.request("/hosts", hosts)).status, 200);
+  const report = JSON.parse(readFileSync("tests/fixtures/operations-history.json", "utf8"));
+  report.windows[0].summary.cost.private_path = "/PRIVATE/token";
+  assert.equal((await r.request("/history", report)).status, 200);
+  const progress = {
+    claims: { repository: repo, run_id: "1", run_attempt: 1, check_run_id: "2", workflow_sha: "c".repeat(40) },
+    value: {
+      schema: "tauceti.operations.progress/v1",
+      session: "f28ca028-01b2-4c5c-9567-5b51b0ae179a",
+      sequence: 1,
+      observed_at: new Date(Date.now()).toISOString(),
+      source_revision: "9".repeat(40),
+      active_compilers: 0,
+      cpu_seconds: 1,
+      phase: "build",
+      completed_modules: 1,
+      failed_modules: 0,
+      last_module: null,
+      last_progress_at: null,
+      log_tail: "PRIVATE",
+    },
+  };
+  assert.equal((await r.request("/progress", progress)).status, 200);
+  assert.equal(r.stored().includes("PRIVATE"), false);
+  const dropped = (await (await r.request("/health")).json()).dropped_fields;
+  assert.deepEqual(
+    Object.fromEntries(Object.entries(dropped).map(([k, v]) => [k, Object.keys(v.paths)])),
+    {
+      hosts: ["hosts[].admission.private_command", "hosts[].environment", "hosts[].worker_memory.cgroup"],
+      history: ["windows[].summary.cost.private_path"],
+      jobs: ["log_tail"],
+    },
+  );
+  await r.flush();
+  assert.equal(r.stored().includes("PRIVATE"), false);
+  // The public manifest carries no dropped-field report: names stay private too.
+  assert.equal("dropped_fields" in r.manifest(), false);
+  assert.equal(r.object(r.manifest().domains.hosts).hosts[0].worker_memory.oom_kill, 2);
 });
 
 test("failed manifest publication retains the last complete generation and retries durably", async (t) => {
@@ -1512,13 +1658,8 @@ test("1000 jobs use existing facts and paginated operations views with distinct 
   assert.equal(reads, 1);
 });
 
-test("host scopes, permanent identities and stale-source evidence reject arbitrary private diagnostics", async (t) => {
-  const r = runtime(t),
-    machine = "a".repeat(32);
-  globalThis.__operationsTestEnv.OPERATIONS_PUBLIC_HOSTS = JSON.stringify([
-    { machine_id: machine, alias: "yael" },
-  ]);
-  const host = {
+/** A complete observed host, as the bridge publishes it. */
+const observedHost = (machine) => ({
     machine_id: machine,
     alias: "yael",
     observed_at: new Date(Date.now() - 120000).toISOString(),
@@ -1576,7 +1717,15 @@ test("host scopes, permanent identities and stale-source evidence reject arbitra
     workers: [],
     slots_truncated: false,
     workers_truncated: false,
-  };
+  });
+
+test("host scopes, permanent identities and stale-source evidence reject arbitrary private diagnostics", async (t) => {
+  const r = runtime(t),
+    machine = "a".repeat(32);
+  globalThis.__operationsTestEnv.OPERATIONS_PUBLIC_HOSTS = JSON.stringify([
+    { machine_id: machine, alias: "yael" },
+  ]);
+  const host = observedHost(machine);
   const frame = {
     schema: "tauceti.operations.hosts-update/v1",
     source: seed.source,
@@ -1584,14 +1733,8 @@ test("host scopes, permanent identities and stale-source evidence reject arbitra
     hosts: [host],
   };
   const bad = structuredClone(frame);
-  bad.hosts[0].worker_memory.cgroup = "/private/cgroup";
+  bad.hosts[0].worker_memory.oom_kill = "PRIVATE";
   assert.equal((await r.request("/hosts", bad)).status, 400);
-  delete bad.hosts[0].worker_memory.cgroup;
-  bad.hosts[0].environment = { TOKEN: "private" };
-  assert.equal((await r.request("/hosts", bad)).status, 400);
-  const privateAdmission = structuredClone(frame);
-  privateAdmission.hosts[0].admission.private_command = "PRIVATE";
-  assert.equal((await r.request("/hosts", privateAdmission)).status, 400);
   assert.equal((await r.request("/hosts", frame)).status, 200);
   await r.flush();
   const hosts = r.object(r.manifest().domains.hosts);
@@ -1658,8 +1801,16 @@ test("shared pilot report exposes bounded public metrics without private snapsho
   assert.equal(history.windows.length, 3);
   assert.equal(history.windows[0].summary.cost.recorded_usd, 2.5);
   const bad = structuredClone(report);
-  bad.windows[0].summary.cost.private_path = "/private/token";
+  bad.windows[0].summary.cost.recorded_usd = "PRIVATE";
   assert.equal((await r.request("/history", bad)).status, 400);
+  const extra = structuredClone(report);
+  extra.windows[0].summary.cost.private_path = "/PRIVATE/token";
+  assert.equal((await r.request("/history", extra)).status, 200);
+  assert.equal(r.stored().includes("PRIVATE"), false);
+  assert.deepEqual(
+    Object.keys((await (await r.request("/health")).json()).dropped_fields.history.paths),
+    ["windows[].summary.cost.private_path"],
+  );
   const corrected = structuredClone(report);
   corrected.windows[0].summary.cost.recorded_usd = 9.5;
   assert.equal((await r.request("/history", corrected)).status, 200);
@@ -2037,7 +2188,7 @@ test("canonical SHA and recorded token coverage accept only their public contrac
   wrongRevision.metadata.dispatch_config.revision = "b".repeat(40);
   assert.equal((await r.request("/queue", wrongRevision)).status, 400);
   const privatePolicy = structuredClone(frame);
-  privatePolicy.metadata.dispatch_config.environment = { TOKEN: "PRIVATE" };
+  privatePolicy.metadata.dispatch_config.namespace_build_cap = "PRIVATE";
   assert.equal((await r.request("/queue", privatePolicy)).status, 400);
   const task = {
     id: "99",
@@ -2081,9 +2232,12 @@ test("canonical SHA and recorded token coverage accept only their public contrac
   bad.metadata.canonical_sha = "PRIVATE_PATH";
   await r.send(bad, 400);
   const secret = structuredClone(frame);
-  secret.changes.at(-1).value.progress.usage.private_prompt = "PRIVATE";
+  secret.changes.at(-1).value.progress.usage.input_tokens.recorded_tokens = "PRIVATE";
   await r.send(secret, 400);
+  frame.changes.at(-1).value.progress.usage.private_prompt = "PRIVATE";
+  frame.metadata.dispatch_config.environment = { TOKEN: "PRIVATE" };
   await r.send(frame);
+  assert.equal(r.stored().includes("PRIVATE"), false);
   await r.flush();
   assert.equal(
     r.object(r.manifest().domains.queue).canonical_sha,

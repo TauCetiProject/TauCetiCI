@@ -54,7 +54,7 @@ allows only `stage` (`preparation`, `verification`, `streaming`),
 Sampler/log times do not refresh the task checkpoint or establish useful work;
 only an observed counter increase advances the progress-change time. A first
 sample or a reset leaves that time unknown. Raw log text and extra fields are
-rejected. Older producers may omit the object. Deploy this compatible reader
+dropped (see "Unlisted fields"). Older producers may omit the object. Deploy this compatible reader
 before enabling the sidecar addition.
 
 Trusted progress POSTs use `/ingest/operations/progress` and short-lived GitHub
@@ -73,6 +73,25 @@ latest finished build, learned from every retained progress report, with its
 own count reaches it. The receiver keeps each public repository's latest estimate
 beyond the report window and drops it when the repository leaves the scope. No
 continuously retrieved logs or new GitHub collector are involved.
+
+## Unlisted fields
+
+Every queue, history, host and progress observation is checked against explicit
+per-object allowlists. A field that is not listed, at any nesting level, is dropped
+before anything is stored, so it never reaches SQLite, R2 or the public API; the rest
+of the observation commits. A publisher that adds a field therefore cannot freeze a
+public domain. Malformed JSON, a listed field with the wrong type or value, a missing
+required field and oversized frames or lists are still rejected with HTTP 400.
+
+For each manifest domain (`queue`, `history`, `hosts`, and `jobs` for progress) the
+receiver records the dropped field paths, never their values: per path, how many
+accepted observations dropped it and when it was last seen, plus a total and a time
+for the domain. Array elements share one path (`metadata.workers[].root`); queue
+records are named by collection (`tasks[].progress.extra`). Paths unseen for seven
+days are forgotten and at most 50 are kept. The record is private, like the field
+names themselves: `GET /admin/operations-health` (admin token) reports it as
+`dropped_fields`, and the public manifest does not. To publish a dropped field, add it
+to the allowlist in `src/operations-model.ts` (or the host and history models).
 
 ## Publication and recovery
 
@@ -129,7 +148,7 @@ leave an orphan object but cannot leave an existence receipt for a missing objec
 ## Validation
 
 The operations tests exercise the actual Durable Object against SQLite, the real
-Python exporter fixture, malformed/private fields, source fencing, partial uploads,
+Python exporter fixture, malformed fields, dropped unlisted fields, source fencing, partial uploads,
 base loss, deleted attempts, R2 failure, continuous ingestion, stopped idle alarms,
 1,200 members, 1,000 jobs, exact identity joins and public cache/ETag/CORS reads.
 A browser-load fixture makes zero upstream calls. OIDC tests verify signed identity

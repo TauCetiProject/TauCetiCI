@@ -1,4 +1,7 @@
-/** Public operations contracts. Unknown fields are rejected at ingestion, not hidden by the UI. */
+/**
+ * Public operations contracts. Fields not on an allowlist are dropped at ingestion, before
+ * anything is stored, never hidden by the UI; malformed values of listed fields still reject.
+ */
 export const QUEUE_SCHEMA = "tauceti.operations.queue/v1";
 export const UPDATE_SCHEMA = "tauceti.operations.queue-update/v1";
 export const COLLECTIONS = [
@@ -95,6 +98,47 @@ const booleanFields = new Set([
   "dispatch_retryable",
 ]);
 
+/** Most distinct dropped paths reported for one validation. */
+export const DROPPED_PATH_LIMIT = 50;
+// Paths of the value under validation by `dropUnknown`, and the unlisted fields dropped so far.
+// Validators are synchronous, so one validation is active at a time.
+let paths: WeakMap<object, string> | undefined;
+let dropped: Set<string> | undefined;
+/** A path segment for a field name; names outside the usual alphabet are not echoed. */
+function segment(name: string) {
+  return /^[A-Za-z0-9_-]{1,64}$/.test(name) ? name : "<nonstandard>";
+}
+function label(value: any, path: string) {
+  if (!value || typeof value !== "object" || !paths) return;
+  paths.set(value, path);
+  if (Array.isArray(value)) for (const item of value) label(item, path + "[]");
+  else
+    for (const [key, item] of Object.entries(value))
+      label(item, path ? path + "." + segment(key) : segment(key));
+}
+/**
+ * Runs `validate` on `value`, recording the path (never the value) of every unlisted field it
+ * drops. Array elements share one path (`changes[].value`), and queue records are named by
+ * collection (`tasks[].progress.extra`).
+ */
+export function dropUnknown<T>(
+  value: any,
+  validate: (value: any) => T,
+): { value: T; dropped: string[] } {
+  paths = new WeakMap();
+  dropped = new Set();
+  try {
+    label(value, "");
+    const result = validate(value);
+    return { value: result, dropped: [...dropped].sort() };
+  } finally {
+    paths = dropped = undefined;
+  }
+}
+/**
+ * Checks that `value` is an object and deletes every field not in `allowed`, so an unlisted
+ * field is never stored or published. A publisher adding a field cannot stop the whole frame.
+ */
 export function object(
   value: any,
   allowed: string,
@@ -102,8 +146,16 @@ export function object(
   if (!value || typeof value !== "object" || Array.isArray(value))
     throw new Error("Expected object");
   const names = new Set(allowed.split(" "));
-  if (Object.keys(value).some((k) => !names.has(k)))
-    throw new Error("Unknown public field");
+  for (const key of Object.keys(value))
+    if (!names.has(key)) {
+      delete value[key];
+      if (dropped && dropped.size < DROPPED_PATH_LIMIT) {
+        const base = paths?.get(value);
+        dropped.add(
+          (base ? base + "." + segment(key) : segment(key)).slice(0, 300),
+        );
+      }
+    }
 }
 export function integer(value: any, min = 0, max = Number.MAX_SAFE_INTEGER) {
   if (!Number.isSafeInteger(value) || value < min || value > max)
@@ -526,6 +578,7 @@ export function queueFrame(value: any, repositories: string[]): QueueFrame {
     object(change, "collection id value");
     if (!COLLECTIONS.includes(change.collection))
       throw new Error("Invalid collection");
+    if (paths) label(change.value, change.collection + "[]");
     identity(change.id);
     if (change.value !== null)
       record(change.collection, change.value, repositories);

@@ -8,7 +8,7 @@ const code = buildSync({
   format: "esm",
   write: false,
 }).outputFiles[0].text;
-const { progressFrame, lakeJobEstimates, withLakeEstimate } = await import(
+const { dropUnknown, progressFrame, lakeJobEstimates, withLakeEstimate } = await import(
   "data:text/javascript;base64," + Buffer.from(code).toString("base64")
 );
 
@@ -62,9 +62,19 @@ test("invalid task counters and rates are rejected", () => {
     { tasks_per_minute: "850" },
     { tasks_per_minute: 1e8 },
     { phase: "audit-everything" },
-    { log_tail: "[1/2] Built" },
   ])
     assert.throws(() => progressFrame({ ...frame, ...patch }));
+});
+
+test("unlisted progress fields are dropped and named, and the known fields kept", () => {
+  const { value, dropped } = dropUnknown(
+    { ...frame, log_tail: "[1/2] Built", canonical_sha: "PRIVATE" },
+    progressFrame,
+  );
+  assert.deepEqual(value, frame);
+  assert.deepEqual(dropped, ["canonical_sha", "log_tail"]);
+  // A dropped field does not excuse an invalid known one.
+  assert.throws(() => dropUnknown({ ...frame, log_tail: "x", phase: "nope" }, progressFrame));
 });
 
 const repo = "TauCetiProject/TauCeti";
