@@ -233,7 +233,7 @@ test("the Worker serves the page from R2 alone", async (t) => {
   assert.equal(page.status, 200);
   assert.match(page.headers.get("content-type"), /text\/html/);
   assert.equal(page.headers.get("cache-control"), "public,max-age=15");
-  assert.match(await page.text(), /PR #47708 in the Tau Ceti merge queue/);
+  assert.match(await page.text(), /Merge queue \(gerat\): PR #47708/);
   const data = await mf.dispatchFetch("https://example.com/queue/pr/47708.json");
   assert.equal(data.headers.get("access-control-allow-origin"), "*");
   const view = await data.json();
@@ -242,6 +242,16 @@ test("the Worker serves the page from R2 alone", async (t) => {
   const head = await mf.dispatchFetch("https://example.com/queue/pr/47708", { method: "HEAD" });
   assert.equal(head.status, 200);
   assert.equal((await mf.dispatchFetch("https://example.com/queue/pr/x")).status, 404);
+  const forgejo = await mf.dispatchFetch("https://example.com/queue/pr/47708?forge=forgejo");
+  assert.equal(forgejo.status, 200);
+  const forgejoText = await forgejo.text();
+  assert.match(forgejoText, /Forgejo pull requests are not published yet/);
+  assert.match(forgejoText, /https:\/\/taucetiproject.org\/ci\/#queue\?pr=47708/);
+  assert.doesNotMatch(forgejoText, /feat: tag/);
+  const forgejoJson = await (await mf.dispatchFetch("https://example.com/queue/pr/47708.json?forge=forgejo")).json();
+  assert.equal(forgejoJson.published, false);
+  assert.equal((await mf.dispatchFetch("https://example.com/queue/pr/47708?forge=gitlab")).status, 400);
+  assert.equal((await mf.dispatchFetch("https://example.com/queue/pr/47708?forge=github")).status, 200);
   // Unreadable published data is a format-appropriate 503, never cached.
   await bucket.put("public/v1/operations/manifest.json", "{not json");
   const broken = await mf.dispatchFetch("https://example.com/queue/pr/48000.json");

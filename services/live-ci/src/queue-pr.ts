@@ -212,7 +212,7 @@ function describeBatch(b: any, head: string | null): string {
 }
 
 export function renderQueuePr(view: any): string {
-  const title = `PR #${view.pr} in the Tau Ceti merge queue`;
+  const title = `Merge queue (gerat): PR #${view.pr}`;
   const out: string[] = [
     `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escape(title)}</title>`,
     `<style>body{font:16px/1.5 system-ui,sans-serif;max-width:52rem;margin:2rem auto;padding:0 1rem}code{font-size:.9em}li{margin:.3rem 0}.note{color:#555}</style></head><body>`,
@@ -263,4 +263,30 @@ export function renderQueuePr(view: any): string {
     "</body></html>",
   );
   return out.join("\n");
+}
+
+/** Forgejo PRs share GitHub's repository key and numbers in the published
+ * data, so a Forgejo number cannot be shown without risking another PR's
+ * record. Until the producer publishes forge identity, say so plainly. */
+export function forgejoUnpublished(pr: string) {
+  return {
+    schema: QUEUE_PR_SCHEMA,
+    pr,
+    forge: "forgejo",
+    published: false,
+    found: false,
+    note: "Forgejo pull requests are not published yet: the queue snapshot does not yet tell them apart from GitHub pull requests with the same number.",
+    interactive_url: INTERACTIVE + pr,
+  };
+}
+
+export function renderForgejoUnpublished(view: any): string {
+  const title = `Merge queue (gerat): Forgejo PR #${view.pr}`;
+  return [
+    `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escape(title)}</title></head><body>`,
+    `<h1>${escape(title)}</h1>`,
+    `<p>${escape(view.note)}</p>`,
+    `<p>Interactive view (it shows every record under this number, from either forge): ${a(view.interactive_url, view.interactive_url)}.</p>`,
+    "</body></html>",
+  ].join("\n");
 }

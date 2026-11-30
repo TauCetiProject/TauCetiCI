@@ -13,7 +13,7 @@ import {
 import { validTelemetry } from "./model";
 import { compactEvent } from "./policy";
 import { verifyPublisher, verifyProgress } from "./oidc";
-import { QUEUE_PR_ROUTE, escape, queuePr, renderQueuePr } from "./queue-pr";
+import { QUEUE_PR_ROUTE, escape, forgejoUnpublished, queuePr, renderForgejoUnpublished, renderQueuePr } from "./queue-pr";
 export { RunDirectory, FactPartition, DayAggregate } from "./storage";
 export { Control } from "./control";
 export { Operations } from "./operations";
@@ -214,8 +214,27 @@ async function handle(
   const queuePrMatch = QUEUE_PR_ROUTE.exec(path);
   if (queuePrMatch && ["GET", "HEAD"].includes(request.method)) {
     // A plain per-PR page built from the public operations objects alone.
-    const scope = await operationsScope(env),
-      format = queuePrMatch[2] ? "json" : "html";
+    const format = queuePrMatch[2] ? "json" : "html";
+    const forge = url.searchParams.get("forge");
+    if (forge !== null && forge !== "github") {
+      const view = forgejoUnpublished(queuePrMatch[1]);
+      const known = forge === "forgejo";
+      return new Response(
+        request.method === "HEAD" ? null : format === "json" ? JSON.stringify(known ? view : { error: "Unknown forge" }) : known ? renderForgejoUnpublished(view) : "<!doctype html><title>Merge queue (gerat)</title><p>Unknown forge; use forge=github or forge=forgejo.</p>",
+        {
+          status: known ? 200 : 400,
+          headers: {
+            ...cors,
+            "Access-Control-Allow-Origin": "*",
+            "Content-Type": format === "json" ? "application/json" : "text/html;charset=utf-8",
+            "Cache-Control": "public,max-age=300",
+            "X-Content-Type-Options": "nosniff",
+            "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'",
+          },
+        },
+      );
+    }
+    const scope = await operationsScope(env);
     const cache = await caches.open("ci-reports-v1"),
       cacheKey = new Request(url.origin + path + "?scope=" + scope);
     let response = await cache.match(cacheKey);

@@ -162,7 +162,7 @@ remain visible. The time axis starts at the first recorded day, within the
 thirty-day window. Queue snapshots were first recorded on 2026-10-04.
 
 `GET /queue/pr/<n>` is a plain HTML page, without scripts, for one pull request's
-place in the merge queue; `GET /queue/pr/<n>.json` is the same view as
+place in the merge queue (gerat); `GET /queue/pr/<n>.json` is the same view as
 `tauceti.operations.queue-pr/v1`. Both are built from the public operations
 objects alone (the manifest, the queue object, the PR's lookup shard and batch
 summaries), honour the public scope, make no GitHub request and never enter a
@@ -173,7 +173,10 @@ latest staging CI attempt, and link to the interactive view at
 for fifteen seconds. The published batch summaries do not mark the control-file
 lane or emergency batches, so after the head the order is approximate. Forgejo
 pull requests are published under the same repository and number as GitHub
-ones, so a number used on both forges shows both records.
+ones, so a number used on both forges shows both records. Until the queue
+publishes forge identity, `?forge=forgejo` returns a page saying Forgejo pull
+requests are not published yet, with the interactive link, rather than a record
+that may belong to a GitHub pull request.
 
 Assets live at `/v1/ci/assets/<revision>/<filename>`. They are uploaded before the
 manifest pointer changes. Public reads use R2 only, support ETags and CORS, and
