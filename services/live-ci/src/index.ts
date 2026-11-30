@@ -13,6 +13,7 @@ import {
 import { validTelemetry } from "./model";
 import { compactEvent } from "./policy";
 import { verifyPublisher, verifyProgress } from "./oidc";
+import { QUEUE_PR_ROUTE, escape, queuePr, renderQueuePr } from "./queue-pr";
 export { RunDirectory, FactPartition, DayAggregate } from "./storage";
 export { Control } from "./control";
 export { Operations } from "./operations";
@@ -209,6 +210,39 @@ async function handle(
         },
       },
     );
+  }
+  const queuePrMatch = QUEUE_PR_ROUTE.exec(path);
+  if (queuePrMatch && ["GET", "HEAD"].includes(request.method)) {
+    // A plain per-PR page built from the public operations objects alone.
+    const scope = await operationsScope(env),
+      format = queuePrMatch[2] ? "json" : "html";
+    const cache = await caches.open("ci-reports-v1"),
+      cacheKey = new Request(url.origin + path + "?scope=" + scope);
+    let response = await cache.match(cacheKey);
+    if (!response) {
+      const read = async (key: string) => {
+        const object = await env.ARCHIVE.get("public" + key);
+        return object ? JSON.parse(await object.text()) : null;
+      };
+      const result = await queuePr(read, scope, queuePrMatch[1]);
+      response = new Response(
+        format === "json" ? JSON.stringify(result.view) : result.status === 200 ? renderQueuePr(result.view) : `<!doctype html><title>Merge queue</title><p>${escape(result.view.error)}. Try again shortly.</p>`,
+        {
+          status: result.status,
+          headers: {
+            ...cors,
+            "Access-Control-Allow-Origin": "*",
+            "Content-Type": format === "json" ? "application/json" : "text/html;charset=utf-8",
+            "Cache-Control": result.status === 200 ? "public,max-age=15" : "no-store",
+            "X-Content-Type-Options": "nosniff",
+            "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'",
+            ...(result.status === 200 ? {} : { "Retry-After": "30" }),
+          },
+        },
+      );
+      if (result.status === 200) ctx.waitUntil(cache.put(cacheKey, response.clone()));
+    }
+    return request.method === "HEAD" ? new Response(null, { status: response.status, headers: response.headers }) : response;
   }
   if ((path.startsWith("/v1/ci/") || path.startsWith("/v1/operations/")) && ["GET", "HEAD"].includes(request.method)) {
     const operations = path.startsWith("/v1/operations/");

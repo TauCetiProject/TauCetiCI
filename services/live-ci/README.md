@@ -161,6 +161,20 @@ as do missing observations more than three minutes apart; isolated valid samples
 remain visible. The time axis starts at the first recorded day, within the
 thirty-day window. Queue snapshots were first recorded on 2026-10-04.
 
+`GET /queue/pr/<n>` is a plain HTML page, without scripts, for one pull request's
+place in the merge queue; `GET /queue/pr/<n>.json` is the same view as
+`tauceti.operations.queue-pr/v1`. Both are built from the public operations
+objects alone (the manifest, the queue object, the PR's lookup shard and batch
+summaries), honour the public scope, make no GitHub request and never enter a
+Durable Object. They show each retained approval, each staging batch the PR
+joined, that batch's state, the batches expected to land before it and its
+latest staging CI attempt, and link to the interactive view at
+`https://taucetiproject.org/ci/#queue?pr=<n>`. Edge and browser caches keep them
+for fifteen seconds. The published batch summaries do not mark the control-file
+lane or emergency batches, so after the head the order is approximate. Forgejo
+pull requests are published under the same repository and number as GitHub
+ones, so a number used on both forges shows both records.
+
 Assets live at `/v1/ci/assets/<revision>/<filename>`. They are uploaded before the
 manifest pointer changes. Public reads use R2 only, support ETags and CORS, and
 carry no GitHub credentials. `/healthz` exposes service identity/version only.
