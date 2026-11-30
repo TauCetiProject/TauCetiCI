@@ -10,6 +10,7 @@
 export const QUEUE_PR_ROUTE = /^\/queue\/pr\/(\d{1,9})(\.json)?$/;
 export const QUEUE_PR_SCHEMA = "tauceti.operations.queue-pr/v1";
 const INTERACTIVE = "https://taucetiproject.org/ci/#queue?pr=";
+const MAX_BATCH_SHARDS = 16;
 
 /** Reads a public object by its `/v1/operations/...` path; null when absent. */
 export type PublicReader = (path: string) => Promise<any | null>;
@@ -88,16 +89,27 @@ export async function queuePr(read: PublicReader, scope: string, pr: string): Pr
     for (const i of record.inputs || []) if (i.batch_id) named.add(String(i.batch_id));
     for (const m of record.members || []) if (m.batch_id) named.add(String(m.batch_id));
   }
-  // Batches outside the summary (older ones) come from their shard.
-  const missing = [...named].filter((id) => /^\d{1,12}$/.test(id) && !summaries.has(id)).slice(0, 8);
+  // Batches outside the summary (older ones) come from their shards, each
+  // shard read once. A PR's retained history rarely spans many shards; past
+  // MAX_BATCH_SHARDS the rest are reported as truncated, not guessed.
+  const missing = [...named].filter((id) => /^\d{1,12}$/.test(id) && !summaries.has(id));
+  const byShard = new Map<number, string[]>();
+  for (const id of missing) {
+    const index = Number(BigInt(id) % 64n);
+    byShard.set(index, [...(byShard.get(index) || []), id]);
+  }
+  const shards = [...byShard.entries()].slice(0, MAX_BATCH_SHARDS);
   await Promise.all(
-    missing.map(async (id) => {
-      const path = objectPath((queue.batch_shards || [])[Number(BigInt(id) % 64n)], scope);
+    shards.map(async ([index, ids]) => {
+      const path = objectPath((queue.batch_shards || [])[index], scope);
       const value = path ? await read(path) : null;
-      const batch = (value?.batches || []).find((b: any) => String(b.id) === id);
-      if (batch) summaries.set(id, batch);
+      for (const id of ids) {
+        const found = (value?.batches || []).find((b: any) => String(b.id) === id);
+        if (found) summaries.set(id, found);
+      }
     }),
   );
+  const batchesTruncated = byShard.size > MAX_BATCH_SHARDS;
   const head = order.length && summaries.get(order[0])?.state === "head" ? order[0] : null;
   const batch = (id: string) => {
     const summary = batchSummary(summaries.get(id));
@@ -150,6 +162,7 @@ export async function queuePr(read: PublicReader, scope: string, pr: string): Pr
       computed_at: str(queue.computed_at),
       canonical_sha: str(queue.canonical_sha),
       head_batch: head,
+      batches_truncated: batchesTruncated,
       line: order,
       line_note:
         "Head first, then the other active batches oldest first. The control-file lane and emergency batches go before older batches but are not marked in the published data, so after the head this order is approximate.",
@@ -188,6 +201,7 @@ function describeBatch(b: any, head: string | null): string {
   if (!b || !b.state) return "not in the published summary";
   if (b.landed_at) return `landed ${b.landed_at}`;
   if (b.state === "head") return "the head: its staging build decides whether it lands";
+  if (b.state !== "open" || b.place_in_line === null) return `${b.state}; no longer in line`;
   const sealed = b.sealed ? "sealed (membership fixed)" : "open (still taking pull requests)";
   const ahead = b.ahead.length
     ? `expected after batch${b.ahead.length > 1 ? "es" : ""} ${b.ahead.join(", ")}`
@@ -243,6 +257,7 @@ export function renderQueuePr(view: any): string {
   }
   out.push(
     `<h2>Queue</h2><p>Batches in the order they are expected to land: ${escape(view.line.join(", ") || "none")}. ${escape(view.line_note)}</p>`,
+    view.batches_truncated ? `<p class="note">Details of some older batches were not read; see the interactive view.</p>` : "",
     `<p class="note">${escape(view.forge_note)} The pull request's live head is not part of this data: a commit pushed after the accepted revision does not land with its batch.</p>`,
     `<p class="note">Machine-readable: ${a(`/queue/pr/${view.pr}.json`, `https://ci-data.taucetiproject.org/queue/pr/${view.pr}.json`)}.</p>`,
     "</body></html>",

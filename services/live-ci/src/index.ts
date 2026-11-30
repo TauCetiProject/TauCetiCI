@@ -224,7 +224,13 @@ async function handle(
         const object = await env.ARCHIVE.get("public" + key);
         return object ? JSON.parse(await object.text()) : null;
       };
-      const result = await queuePr(read, scope, queuePrMatch[1]);
+      let result;
+      try {
+        result = await queuePr(read, scope, queuePrMatch[1]);
+      } catch (error) {
+        console.warn("queue PR page read failed", error);
+        result = { status: 503, view: { error: "Queue data could not be read" } };
+      }
       response = new Response(
         format === "json" ? JSON.stringify(result.view) : result.status === 200 ? renderQueuePr(result.view) : `<!doctype html><title>Merge queue</title><p>${escape(result.view.error)}. Try again shortly.</p>`,
         {
@@ -242,7 +248,11 @@ async function handle(
       );
       if (result.status === 200) ctx.waitUntil(cache.put(cacheKey, response.clone()));
     }
-    return request.method === "HEAD" ? new Response(null, { status: response.status, headers: response.headers }) : response;
+    // Zone browser-TTL settings can rewrite headers on Cache API hits; keep
+    // the page's own fifteen seconds.
+    const headers = new Headers(response.headers);
+    if (response.status === 200) headers.set("Cache-Control", "public,max-age=15");
+    return new Response(request.method === "HEAD" ? null : response.body, { status: response.status, headers });
   }
   if ((path.startsWith("/v1/ci/") || path.startsWith("/v1/operations/")) && ["GET", "HEAD"].includes(request.method)) {
     const operations = path.startsWith("/v1/operations/");

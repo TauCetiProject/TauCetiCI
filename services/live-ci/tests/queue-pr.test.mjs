@@ -164,6 +164,8 @@ test("a member's batch, its place in line and its history are reported", async (
   assert.doesNotMatch(html, /<script/i);
   assert.doesNotMatch(html, /javascript:/);
   assert.match(html, /&lt;script&gt;x&lt;\/script&gt;/);
+  assert.match(html, /Batch: rejected; no longer in line\./);
+  assert.equal(view.batches_truncated, false);
 });
 
 test("the head batch reports its CI attempt", async () => {
@@ -240,4 +242,10 @@ test("the Worker serves the page from R2 alone", async (t) => {
   const head = await mf.dispatchFetch("https://example.com/queue/pr/47708", { method: "HEAD" });
   assert.equal(head.status, 200);
   assert.equal((await mf.dispatchFetch("https://example.com/queue/pr/x")).status, 404);
+  // Unreadable published data is a format-appropriate 503, never cached.
+  await bucket.put("public/v1/operations/manifest.json", "{not json");
+  const broken = await mf.dispatchFetch("https://example.com/queue/pr/48000.json");
+  assert.equal(broken.status, 503);
+  assert.equal(broken.headers.get("cache-control"), "no-store");
+  assert.equal((await broken.json()).error, "Queue data could not be read");
 });
