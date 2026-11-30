@@ -23,6 +23,7 @@ import { env as bindings } from "cloudflare:workers";
 import { call, digest, json, now, operationsScope, type Env } from "./types";
 import {
   canonical,
+  dropUnknown,
   QUEUE_SCHEMA,
   queueFrame,
   progressFrame,
@@ -250,6 +251,48 @@ export class Operations {
        WHERE ops_meta.value IS NOT excluded.value`,
       key,
       JSON.stringify(value),
+    );
+  }
+  /**
+   * Remembers, per domain, which unlisted field paths (never values) ingestion dropped, how
+   * many accepted observations dropped each, and when. Paths unseen for a week are forgotten.
+   */
+  private recordDropped(domain: Domain, paths: string[]) {
+    if (!paths.length) return;
+    const at = new Date(now() * 1000).toISOString(),
+      old = this.droppedRecord(domain),
+      // A Map, so a field literally named __proto__ is kept like any other.
+      kept = new Map<string, { count: number; at: string }>(
+        Object.entries<any>(old?.paths || {}),
+      );
+    for (const path of paths)
+      kept.set(path, { count: (kept.get(path)?.count || 0) + 1, at });
+    const recent = [...kept]
+      .sort(([, a], [, b]) => Date.parse(b.at) - Date.parse(a.at))
+      .slice(0, 50);
+    this.set("dropped_fields/" + domain, {
+      count: (old?.count || 0) + 1,
+      at,
+      paths: Object.fromEntries(recent.sort(([a], [b]) => (a < b ? -1 : 1))),
+    });
+  }
+  /** A domain's dropped-field record without paths unseen for a week; none if all are. */
+  private droppedRecord(domain: Domain) {
+    const value = this.get("dropped_fields/" + domain),
+      horizon = (now() - 7 * 86400) * 1000,
+      paths = Object.entries<any>(value?.paths || {}).filter(
+        ([, entry]) => Date.parse(entry.at) >= horizon,
+      );
+    return paths.length
+      ? { ...value, paths: Object.fromEntries(paths) }
+      : undefined;
+  }
+  private droppedFields() {
+    return Object.fromEntries(
+      DOMAINS.flatMap((kind) => {
+        const value = this.droppedRecord(kind);
+        return value ? [[kind, value]] : [];
+      }),
     );
   }
   private repositories(): string[] {
@@ -2935,9 +2978,11 @@ export class Operations {
       } });
     }
     if (path === "/queue") {
-      let frame: QueueFrame;
+      let frame: QueueFrame, dropped: string[];
       try {
-        frame = queueFrame(await request.json(), this.repositories());
+        ({ value: frame, dropped } = dropUnknown(await request.json(), (v) =>
+          queueFrame(v, this.repositories()),
+        ));
       } catch {
         return json(
           { error: "Invalid public observation", code: "invalid_frame" },
@@ -2951,9 +2996,12 @@ export class Operations {
       // The digest above is awaited; check again before writing.
       if (this.storageFull()) return storageFullResponse();
       try {
-        result = this.ctx.storage.transactionSync(() =>
-          this.stage(frame, fingerprint),
-        );
+        result = this.ctx.storage.transactionSync(() => {
+          const staged = this.stage(frame, fingerprint);
+          // Only a frame the receiver staged or committed counts as an accepted observation.
+          if (!staged.status) this.recordDropped("queue", dropped);
+          return staged;
+        });
       } catch (error) {
         if (error instanceof StorageFullError) return storageFullResponse();
         const message = error instanceof Error ? error.message : "";
@@ -2969,9 +3017,11 @@ export class Operations {
       return json(result, result.status || 200);
     }
     if (path === "/history") {
-      let value;
+      let value, dropped: string[];
       try {
-        value = historyFrame(await request.json(), this.repositories());
+        ({ value, dropped } = dropUnknown(await request.json(), (v) =>
+          historyFrame(v, this.repositories()),
+        ));
       } catch {
         return json({ error: "Invalid public history" }, 400);
       }
@@ -2985,15 +3035,16 @@ export class Operations {
         this.set("history", value);
         this.set("history_received", new Date(now() * 1000).toISOString());
         this.set("revision", (this.get("revision") || 0) + 1);
+        this.recordDropped("history", dropped);
       });
       await this.schedule();
       return json({ accepted: true });
     }
     if (path === "/progress") {
-      let body: any, value;
+      let body: any, value, dropped: string[];
       try {
         body = await request.json();
-        value = progressFrame(body.value);
+        ({ value, dropped } = dropUnknown(body.value, progressFrame));
       } catch {
         return json({ error: "Invalid public progress" }, 400);
       }
@@ -3030,21 +3081,24 @@ export class Operations {
         JSON.stringify(value),
       );
       this.sql.exec("DELETE FROM ops_progress WHERE received<?", now() - 86400);
+      this.recordDropped("jobs", dropped);
       this.set("jobs_revision", (this.get("jobs_revision") || 0) + 1);
       this.set("revision", (this.get("revision") || 0) + 1);
       await this.schedule();
       return json({ accepted: true });
     }
     if (path === "/host") {
-      let frame;
+      let frame, dropped: string[];
       try {
         const value: any = await request.json(),
           registry = publicHosts(this.env.OPERATIONS_PUBLIC_HOSTS);
         if (value.hosts?.length !== 1) throw new Error("Expected one machine");
-        frame = hostFrame(
-          value,
-          registry.filter((h) => h.machine_id === value.hosts[0].machine_id),
-        );
+        ({ value: frame, dropped } = dropUnknown(value, (v) =>
+          hostFrame(
+            v,
+            registry.filter((h) => h.machine_id === v.hosts[0].machine_id),
+          ),
+        ));
       } catch {
         return json({ error: "Invalid scoped host observation" }, 400);
       }
@@ -3077,18 +3131,19 @@ export class Operations {
           JSON.stringify(host),
         );
         this.recordHost(host);
+        this.recordDropped("hosts", dropped);
       });
       this.set("revision", (this.get("revision") || 0) + 1);
       await this.schedule();
       return json({ accepted: true });
     }
     if (path === "/hosts") {
-      let frame;
+      let frame, dropped: string[];
       try {
-        frame = hostFrame(
-          await request.json(),
-          publicHosts(this.env.OPERATIONS_PUBLIC_HOSTS),
-        );
+        const registry = publicHosts(this.env.OPERATIONS_PUBLIC_HOSTS);
+        ({ value: frame, dropped } = dropUnknown(await request.json(), (v) =>
+          hostFrame(v, registry),
+        ));
       } catch {
         return json({ error: "Invalid public host observation" }, 400);
       }
@@ -3118,6 +3173,7 @@ export class Operations {
         this.set("hosts_received", new Date(now() * 1000).toISOString());
         this.set("revision", (this.get("revision") || 0) + 1);
         for (const host of frame.hosts) this.recordHost(host);
+        this.recordDropped("hosts", dropped);
       });
       await this.schedule();
       return json({ accepted: true });
@@ -3230,6 +3286,8 @@ export class Operations {
         staged_frames: this.sql
           .exec<{ count: number }>("SELECT COUNT(*) count FROM ops_frames")
           .one().count,
+        // Unlisted field paths ingestion dropped; private, like the rest of this report.
+        dropped_fields: this.droppedFields(),
       });
     }
     return json({ error: "Not found" }, 404);

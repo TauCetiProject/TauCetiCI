@@ -539,6 +539,10 @@ async function handle(
     }
     if (path === "/admin/health")
       return json(await call(env.CONTROL, "control", "/health"));
+    if (path === "/admin/operations-health" && request.method === "GET") {
+      if (!env.OPERATIONS) return json({ error: "Operations reporting unavailable" }, 503);
+      return stub(env.OPERATIONS, "operations").fetch("https://internal/health");
+    }
     if (path === "/admin/operations-storage" && request.method === "GET") {
       if (!env.OPERATIONS) return json({ error: "Operations reporting unavailable" }, 503);
       const query = new URLSearchParams();
