@@ -4600,3 +4600,55 @@ test("without ops_children receipts write links and liveness follows them", asyn
     reachable,
   );
 });
+
+test("an open task's claim history is published with reason codes and times only", async (t) => {
+  const r = runtime(t),
+    frame = structuredClone(seed);
+  const head = frame.changes.find((c) => c.collection === "batches").value;
+  const history = {
+    claims: 49,
+    submissions: 0,
+    last_submission_at: null,
+    releases_since_submission: 48,
+    recent_releases: [
+      { reason: "agent_failed", claimed_at: "2026-12-09T01:00:00Z", released_at: "2026-12-09T01:20:00Z" },
+    ],
+  };
+  const task = {
+    id: "2165",
+    kind: "repair",
+    batch_id: head.id,
+    batch_version: head.version,
+    state: "open",
+    resolution: "",
+    ci_attempt_id: null,
+    created_at: seed.metadata.observed_at,
+    resolved_at: null,
+    progress: { coverage: "unavailable", observed_at: null },
+    claim_history: history,
+  };
+  frame.changes.push({ collection: "tasks", id: task.id, value: task });
+  for (const change of [
+    (h) => (h.claims = -1),
+    (h) => (h.releases_since_submission = 1.5),
+    (h) => (h.last_submission_at = "yesterday"),
+    (h) => (h.recent_releases[0].reason = "agent failed: PRIVATE /home/path"),
+    (h) => (h.recent_releases = Array.from({ length: 11 }, () => h.recent_releases[0])),
+  ]) {
+    const invalid = structuredClone(frame);
+    change(invalid.changes.at(-1).value.claim_history);
+    await r.send(invalid, 400);
+  }
+  // An error text or claim token beside the listed fields is dropped, never stored.
+  const extra = structuredClone(frame);
+  extra.changes.at(-1).value.claim_history.recent_releases[0].error = "PRIVATE";
+  extra.changes.at(-1).value.claim_history.token = "PRIVATE";
+  await r.send(extra);
+  assert.equal(r.stored().includes("PRIVATE"), false);
+  await r.flush();
+  const queue = r.object(r.manifest().domains.queue);
+  assert.deepEqual(
+    queue.batches.find((b) => b.id === head.id).active_tasks[0].claim_history,
+    history,
+  );
+});

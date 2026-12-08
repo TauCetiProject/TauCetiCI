@@ -1,6 +1,7 @@
 /**
  * A plain, script-free page for one pull request's place in the merge queue
- * (`/queue/pr/<n>` and `/queue/pr/<n>.json`). It reads only the public
+ * (`/queue/pr/<n>` and `/queue/pr/<n>.json`), and one for the head batch's
+ * open tasks (`/queue/head` and `/queue/head.json`). They read only the public
  * operations objects the website already reads: the manifest, the queue
  * domain object, the PR's lookup shard and, for the batches it names, the
  * batch summaries. It makes no GitHub request and never enters a Durable
@@ -8,7 +9,11 @@
  */
 
 export const QUEUE_PR_ROUTE = /^\/queue\/pr\/(\d{1,9})(\.json)?$/;
+export const QUEUE_HEAD_ROUTE = /^\/queue\/head(\.json)?$/;
 export const QUEUE_PR_SCHEMA = "tauceti.operations.queue-pr/v1";
+export const QUEUE_HEAD_SCHEMA = "tauceti.operations.queue-head/v1";
+/** Releases since the last submission, none of them delivering work, from which a task is looping. */
+export const LOOPING_RELEASES = 3;
 const INTERACTIVE = "https://taucetiproject.org/ci/#queue?pr=";
 const MAX_BATCH_SHARDS = 16;
 
@@ -24,6 +29,101 @@ function objectPath(ref: any, scope: string): string | null {
 
 function str(value: any): string | null {
   return typeof value === "string" && value ? value : null;
+}
+
+function count(value: any): number | null {
+  return Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+
+function seconds(from: any, to: any): number | null {
+  const start = Date.parse(from),
+    end = Date.parse(to);
+  return Number.isFinite(start) && Number.isFinite(end) ? Math.max(0, Math.round((end - start) / 1000)) : null;
+}
+
+/**
+ * One open task's attempts, from the batch summary's `active_tasks` (with the publisher's
+ * `claim_history`) and the snapshot's active claims, both already in the queue object. Ages are
+ * measured to the snapshot's observation time, not the time of the request.
+ * `state` is `looping` when at least LOOPING_RELEASES claims have been released since the last
+ * submission (or since the task opened) without delivering work, `working` while a claim is held
+ * or a submission is newer than every release, and otherwise `waiting` for a worker.
+ */
+export function taskAttempts(task: any, claims: any[], latestAttempt: any, observedAt: string | null) {
+  const history = task.claim_history && typeof task.claim_history === "object" ? task.claim_history : null;
+  const claim = claims
+    .filter(
+      (c: any) =>
+        c &&
+        String(c.task_id) === String(task.id) &&
+        !(observedAt && typeof c.expires_at === "string" && c.expires_at <= observedAt),
+    )
+    .sort((a: any, b: any) => String(b.created_at || "").localeCompare(String(a.created_at || "")))[0];
+  const releases = Array.isArray(history?.recent_releases)
+    ? history.recent_releases.map((r: any) => ({
+        reason: str(r.reason),
+        claimed_at: str(r.claimed_at),
+        released_at: str(r.released_at),
+        seconds: seconds(r.claimed_at, r.released_at),
+      }))
+    : [];
+  const looping = count(history?.releases_since_submission);
+  const lastSubmission = str(history?.last_submission_at);
+  const newestRelease = releases[0]?.released_at || null;
+  let state: string, summary: string;
+  if (!history) {
+    state = claim ? "working" : "unknown";
+    summary = claim ? "working" : "attempt history not published";
+  } else if (looping !== null && looping >= LOOPING_RELEASES) {
+    state = "looping";
+    summary = `looping: ${looping} attempts rejected since ${lastSubmission ? "the last submission" : "the task opened"}`;
+    if (claim) summary += "; another attempt is running";
+  } else if (claim) {
+    state = "working";
+    summary = (count(history.claims) ?? 0) <= 1 ? "working (first attempt)" : "working";
+  } else if (lastSubmission && (!newestRelease || lastSubmission >= newestRelease)) {
+    state = "working";
+    summary = "working: a submission is being checked";
+  } else {
+    state = "waiting";
+    summary = "waiting for a worker";
+  }
+  const attemptUrl = str(latestAttempt?.url);
+  return {
+    id: String(task.id),
+    kind: str(task.kind),
+    batch_id: task.batch_id ? String(task.batch_id) : null,
+    created_at: str(task.created_at),
+    open_seconds: seconds(task.created_at, observedAt),
+    claims: count(history?.claims),
+    submissions: count(history?.submissions),
+    last_submission_at: lastSubmission,
+    releases_since_submission: looping,
+    recent_releases: releases,
+    current_claim: claim
+      ? {
+          worker: str(claim.worker),
+          claimed_at: str(claim.created_at),
+          expires_at: str(claim.expires_at),
+          seconds: seconds(claim.created_at, observedAt),
+        }
+      : null,
+    state,
+    summary,
+    latest_ci_attempt: latestAttempt
+      ? {
+          id: str(latestAttempt.id),
+          result: str(latestAttempt.conclusion) || str(latestAttempt.outcome) || str(latestAttempt.status),
+          url: attemptUrl,
+        }
+      : null,
+  };
+}
+
+function openTasks(batch: any, claims: any[], observedAt: string | null) {
+  return (Array.isArray(batch?.active_tasks) ? batch.active_tasks : [])
+    .filter((t: any) => t && t.state === "open")
+    .map((t: any) => taskAttempts(t, claims, batch.latest_attempt || null, observedAt));
 }
 
 function batchSummary(batch: any) {
@@ -111,6 +211,8 @@ export async function queuePr(read: PublicReader, scope: string, pr: string): Pr
   );
   const batchesTruncated = byShard.size > MAX_BATCH_SHARDS;
   const head = order.length && summaries.get(order[0])?.state === "head" ? order[0] : null;
+  const claims = Array.isArray(queue.claims) ? queue.claims : [];
+  const observed = str(queue.observed_at);
   const batch = (id: string) => {
     const summary = batchSummary(summaries.get(id));
     const place = order.indexOf(id);
@@ -119,8 +221,9 @@ export async function queuePr(read: PublicReader, scope: string, pr: string): Pr
           ...summary,
           place_in_line: place < 0 ? null : place,
           ahead: place < 0 ? [] : order.slice(0, place),
+          open_tasks: openTasks(summaries.get(id), claims, observed),
         }
-      : { id, state: null, place_in_line: null, ahead: [] };
+      : { id, state: null, place_in_line: null, ahead: [], open_tasks: [] };
   };
   const prs = records.map((record: any) => ({
     repository: record.repository,
@@ -162,6 +265,7 @@ export async function queuePr(read: PublicReader, scope: string, pr: string): Pr
       computed_at: str(queue.computed_at),
       canonical_sha: str(queue.canonical_sha),
       head_batch: head,
+      head_tasks: head ? openTasks(summaries.get(head), claims, observed) : [],
       batches_truncated: batchesTruncated,
       line: order,
       line_note:
@@ -171,6 +275,33 @@ export async function queuePr(read: PublicReader, scope: string, pr: string): Pr
       interactive_url: INTERACTIVE + pr,
       prs,
       batches: Object.fromEntries([...named].map((id) => [id, batch(id)])),
+    },
+  };
+}
+
+/** The head batch and its open tasks: the manifest and the queue object, nothing else. */
+export async function queueHead(read: PublicReader, scope: string): Promise<QueuePrResult> {
+  const manifest = await read("/v1/operations/manifest.json");
+  if (!manifest) return { status: 503, view: { error: "Queue data is not published yet" } };
+  if (manifest.scope !== scope) return { status: 503, view: { error: "Public scope is being refreshed" } };
+  const queuePath = objectPath(manifest.domains?.queue, scope);
+  const queue = queuePath ? await read(queuePath) : null;
+  if (!queue) return { status: 503, view: { error: "Queue data is not published yet" } };
+  const order = line(queue);
+  const summaries = new Map<string, any>((queue.batches || []).map((b: any) => [String(b.id), b]));
+  const head = order.length && summaries.get(order[0])?.state === "head" ? summaries.get(order[0]) : null;
+  const observed = str(queue.observed_at);
+  return {
+    status: 200,
+    view: {
+      schema: QUEUE_HEAD_SCHEMA,
+      observed_at: observed,
+      computed_at: str(queue.computed_at),
+      head_batch: head ? String(head.id) : null,
+      batch: head ? batchSummary(head) : null,
+      head_tasks: head ? openTasks(head, Array.isArray(queue.claims) ? queue.claims : [], observed) : [],
+      line: order,
+      interactive_url: INTERACTIVE.replace("?pr=", ""),
     },
   };
 }
@@ -211,6 +342,60 @@ function describeBatch(b: any, head: string | null): string {
   return `${sealed}, ${ahead}`;
 }
 
+function duration(value: any): string {
+  if (typeof value !== "number" || !Number.isFinite(value)) return "unknown";
+  const minutes = Math.floor(value / 60),
+    hours = Math.floor(minutes / 60),
+    days = Math.floor(hours / 24);
+  if (days) return `${days}d ${hours % 24}h`;
+  if (hours) return `${hours}h ${minutes % 60}m`;
+  return minutes ? `${minutes}m` : `${Math.round(value)}s`;
+}
+
+/** Open tasks as a list: state first, then the counts, the current claim and the newest releases. */
+export function renderTasks(tasks: any[]): string {
+  if (!tasks.length) return "";
+  const items = tasks.map((t: any) => {
+    const parts = [
+      `<strong>Task ${escape(t.id)} (${escape(t.kind || "unknown")}): ${escape(t.summary)}</strong>.`,
+      ` Open ${escape(duration(t.open_seconds))} (since ${escape(t.created_at || "unknown")}).`,
+    ];
+    if (t.claims !== null || t.submissions !== null)
+      parts.push(
+        ` Claimed ${escape(t.claims ?? "?")} time${t.claims === 1 ? "" : "s"}; ${escape(t.submissions ?? "?")} submission${t.submissions === 1 ? "" : "s"}` +
+          (t.last_submission_at ? `, the last ${escape(t.last_submission_at)}` : "") +
+          ".",
+      );
+    parts.push(
+      t.current_claim
+        ? ` Current claim: ${escape(t.current_claim.worker || "unknown worker")}, running ${escape(duration(t.current_claim.seconds))} (claimed ${escape(t.current_claim.claimed_at || "unknown")}).`
+        : " No worker holds it.",
+    );
+    if (t.recent_releases.length)
+      parts.push(
+        " Recent releases, newest first: " +
+          t.recent_releases
+            .map(
+              (r: any) =>
+                `<code>${escape(r.reason || "unknown")}</code> ${escape(r.released_at || "unknown")}` +
+                (r.seconds !== null ? ` after ${escape(duration(r.seconds))}` : ""),
+            )
+            .join("; ") +
+          ".",
+      );
+    const attempt = t.latest_ci_attempt;
+    if (attempt)
+      parts.push(
+        ` Latest staging CI attempt ${escape(attempt.id || "?")}: ${escape(attempt.result || "unknown")}${attempt.url ? " (" + a("run", attempt.url) + ")" : ""}.`,
+      );
+    return `<li class="task-${escape(t.state)}">${parts.join("")}</li>`;
+  });
+  return `<ul>${items.join("")}</ul>`;
+}
+
+const TASK_NOTE =
+  "A task is looping when at least three claims have been released since its last submission (or since it opened) without delivering work; it is working while a worker holds it or a submission is being checked, and otherwise waiting for a worker. Workers are named by an alias. Ages are measured to the time the queue data was observed.";
+
 export function renderQueuePr(view: any): string {
   const title = `Merge queue (gerat): PR #${view.pr}`;
   const out: string[] = [
@@ -250,6 +435,8 @@ export function renderQueuePr(view: any): string {
       if (attempt)
         line += ` Latest staging CI attempt ${escape(attempt.id || "?")}: ${escape(attempt.conclusion || attempt.outcome || attempt.status || "unknown")}${attempt.url ? " (" + a("run", attempt.url) + ")" : ""}.`;
       if (m.explanation) line += `<br><span class="note">${escape(m.explanation)}</span>`;
+      if (b && b.open_tasks?.length && !m.removed && !m.withdrawn && !m.landed_at)
+        line += `<br>Open tasks on this batch:${renderTasks(b.open_tasks)}`;
       out.push(line + "</li>");
     }
     if (!pr.members.length) out.push("<li>Not in a staging batch.</li>");
@@ -257,12 +444,42 @@ export function renderQueuePr(view: any): string {
   }
   out.push(
     `<h2>Queue</h2><p>Batches in the order they are expected to land: ${escape(view.line.join(", ") || "none")}. ${escape(view.line_note)}</p>`,
+    view.head_batch
+      ? `<h3>Head batch ${escape(view.head_batch)}</h3>` +
+          (view.head_tasks?.length
+            ? `<p>Open tasks:</p>${renderTasks(view.head_tasks)}<p class="note">${escape(TASK_NOTE)}</p>`
+            : "<p>No open tasks.</p>")
+      : "",
     view.batches_truncated ? `<p class="note">Details of some older batches were not read; see the interactive view.</p>` : "",
     `<p class="note">${escape(view.forge_note)} The pull request's live head is not part of this data: a commit pushed after the accepted revision does not land with its batch.</p>`,
     `<p class="note">Machine-readable: ${a(`/queue/pr/${view.pr}.json`, `https://ci-data.taucetiproject.org/queue/pr/${view.pr}.json`)}.</p>`,
     "</body></html>",
   );
   return out.join("\n");
+}
+
+export function renderQueueHead(view: any): string {
+  const title = "Merge queue (gerat): head batch";
+  const b = view.batch;
+  const attempt = b && b.latest_attempt;
+  return [
+    `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escape(title)}</title>`,
+    `<style>body{font:16px/1.5 system-ui,sans-serif;max-width:52rem;margin:2rem auto;padding:0 1rem}code{font-size:.9em}li{margin:.3rem 0}.note{color:#555}</style></head><body>`,
+    `<h1>${escape(title)}</h1>`,
+    `<p class="note">Queue data observed ${escape(view.observed_at || "unknown")}. This page reads the published queue snapshot and refreshes when reloaded. Interactive view: ${a(view.interactive_url, view.interactive_url)}.</p>`,
+    b
+      ? `<p>Batch ${escape(b.id)} (version ${escape(b.version ?? "?")}, ${escape(b.size ?? "?")} members) is the head: its staging build decides whether it lands.` +
+          (attempt
+            ? ` Latest staging CI attempt ${escape(attempt.id || "?")}: ${escape(attempt.conclusion || attempt.outcome || attempt.status || "unknown")}${attempt.url ? " (" + a("run", attempt.url) + ")" : ""}.`
+            : "") +
+          "</p>"
+      : "<p>No batch is the head.</p>",
+    b ? (view.head_tasks.length ? `<h2>Open tasks</h2>${renderTasks(view.head_tasks)}` : "<p>No open tasks.</p>") : "",
+    `<p class="note">${escape(TASK_NOTE)}</p>`,
+    `<p>Batches in the order they are expected to land: ${escape(view.line.join(", ") || "none")}. One pull request's place: <code>/queue/pr/&lt;number&gt;</code>.</p>`,
+    `<p class="note">Machine-readable: ${a("/queue/head.json", "https://ci-data.taucetiproject.org/queue/head.json")}.</p>`,
+    "</body></html>",
+  ].join("\n");
 }
 
 /** Forgejo PRs share GitHub's repository key and numbers in the published

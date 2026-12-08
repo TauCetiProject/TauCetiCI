@@ -13,7 +13,7 @@ const code = await build({
   format: "esm",
   write: false,
 });
-const { queuePr, renderQueuePr, QUEUE_PR_ROUTE } = await import(
+const { queuePr, queueHead, renderQueuePr, renderQueueHead, taskAttempts, QUEUE_PR_ROUTE, QUEUE_HEAD_ROUTE } = await import(
   "data:text/javascript;base64," + Buffer.from(code.outputFiles[0].text).toString("base64")
 );
 
@@ -180,6 +180,104 @@ test("the head batch reports its CI attempt", async () => {
   assert.match(html, /Latest staging CI attempt 480: pending \(<a href="https:\/\/github.com\/x\/y\/actions\/runs\/1">run<\/a>\)/);
 });
 
+const task = (id, history, extra = {}) => ({
+  id: String(id),
+  kind: "repair",
+  batch_id: "1443",
+  state: "open",
+  created_at: "2026-11-29T11:15:49Z",
+  claim_history: history,
+  ...extra,
+});
+const looping = {
+  claims: 49,
+  submissions: 0,
+  last_submission_at: null,
+  releases_since_submission: 48,
+  recent_releases: [
+    { reason: "agent_failed", claimed_at: "2026-11-30T01:30:00Z", released_at: "2026-11-30T01:50:30Z" },
+    { reason: "agent_failed", claimed_at: "2026-11-30T01:05:00Z", released_at: "2026-11-30T01:25:00Z" },
+  ],
+};
+
+test("open tasks on the head say whether they are working, looping or waiting", async () => {
+  const scope = "a".repeat(64);
+  const objects = published(scope);
+  const queue = objects.get(`/v1/operations/objects/${scope}/${hex(1)}.json`);
+  queue.batches[0].active_tasks = [
+    task(2165, looping),
+    task(2166, { claims: 1, submissions: 0, last_submission_at: null, releases_since_submission: 0, recent_releases: [] }),
+    task(2167, {
+      claims: 3,
+      submissions: 1,
+      last_submission_at: "2026-11-30T01:00:00Z",
+      releases_since_submission: 2,
+      recent_releases: [{ reason: "expired", claimed_at: "2026-11-30T01:10:00Z", released_at: "2026-11-30T01:40:00Z" }],
+    }),
+    task(2168, { claims: 2, submissions: 1, last_submission_at: "2026-11-30T02:00:00Z", releases_since_submission: 0, recent_releases: [{ reason: "submitted", claimed_at: "2026-11-30T01:10:00Z", released_at: "2026-11-30T02:00:00Z" }] }),
+    task(2169, looping, { state: "submitted" }),
+  ];
+  queue.claims = [
+    { batch_id: "1443", task_id: "2165", operation: "task", worker: "queue-worker-0123456789ab", created_at: "2026-11-30T02:00:49Z", expires_at: "2026-11-30T03:00:00Z" },
+    { batch_id: "1443", task_id: "2166", operation: "task", worker: "queue-worker-ba9876543210", created_at: "2026-11-30T02:10:49Z", expires_at: "2026-11-30T03:00:00Z" },
+    // Expired before the observation: not a current claim.
+    { batch_id: "1443", task_id: "2167", operation: "task", worker: "queue-worker-ffffffffffff", created_at: "2026-11-30T01:00:00Z", expires_at: "2026-11-30T02:00:00Z" },
+  ];
+  const { view } = await queuePr(reader(objects), scope, "47708");
+  const byId = Object.fromEntries(view.head_tasks.map((t) => [t.id, t]));
+  assert.deepEqual(Object.keys(byId), ["2165", "2166", "2167", "2168"]);
+  assert.equal(byId["2165"].state, "looping");
+  assert.equal(byId["2165"].summary, "looping: 48 attempts rejected since the task opened; another attempt is running");
+  assert.equal(byId["2165"].open_seconds, 15 * 3600);
+  assert.equal(byId["2165"].current_claim.seconds, 15 * 60);
+  assert.equal(byId["2165"].recent_releases[0].seconds, 20 * 60 + 30);
+  assert.equal(byId["2165"].latest_ci_attempt.url, "https://github.com/x/y/actions/runs/1");
+  assert.equal(byId["2166"].summary, "working (first attempt)");
+  assert.equal(byId["2167"].state, "waiting");
+  assert.equal(byId["2167"].current_claim, null);
+  assert.equal(byId["2168"].summary, "working: a submission is being checked");
+  const html = renderQueuePr(view);
+  assert.match(html, /<h3>Head batch 1443<\/h3>/);
+  assert.match(html, /Task 2165 \(repair\): looping: 48 attempts rejected since the task opened/);
+  assert.match(html, /Open 15h 0m/);
+  assert.match(html, /Claimed 49 times; 0 submissions\./);
+  assert.match(html, /Current claim: queue-worker-0123456789ab, running 15m/);
+  assert.match(html, /<code>agent_failed<\/code> 2026-11-30T01:50:30Z after 20m/);
+  assert.match(html, /Task 2167 \(repair\): waiting for a worker<\/strong>\. .*No worker holds it\./);
+  // A member of the head batch sees its open tasks under its own batch too.
+  const shard = objects.get(`/v1/operations/objects/${scope}/${hex(1000 + (47708 % 64))}.json`);
+  shard.prs[repo + "#47708"].members[0].batch_id = "1443";
+  const member = await queuePr(reader(objects), scope, "47708");
+  assert.equal(member.view.batches["1443"].open_tasks.length, 4);
+  assert.match(renderQueuePr(member.view), /Open tasks on this batch:<ul>/);
+  // The head page reads the manifest and queue object alone.
+  const reads = [];
+  const counting = async (path) => (reads.push(path), objects.get(path) ?? null);
+  const head = await queueHead(counting, scope);
+  assert.equal(reads.length, 2);
+  assert.equal(head.view.head_batch, "1443");
+  assert.equal(head.view.head_tasks.length, 4);
+  const page = renderQueueHead(head.view);
+  assert.match(page, /Batch 1443 \(version 2, 2 members\) is the head/);
+  assert.match(page, /looping: 48 attempts rejected/);
+  assert.doesNotMatch(page, /<script/i);
+});
+
+test("a task without published history is shown without a guessed state", () => {
+  const view = taskAttempts(task(1, undefined), [], null, "2026-11-30T02:15:49Z");
+  assert.equal(view.state, "unknown");
+  assert.equal(view.claims, null);
+  const escaped = taskAttempts(task(2, { ...looping, recent_releases: [{ reason: "<b>x</b>" }] }), [], null, null);
+  assert.equal(escaped.open_seconds, null);
+  assert.equal(escaped.recent_releases[0].reason, "<b>x</b>");
+});
+
+test("the head route", () => {
+  assert.equal(QUEUE_HEAD_ROUTE.test("/queue/head"), true);
+  assert.equal("/queue/head.json".match(QUEUE_HEAD_ROUTE)[1], ".json");
+  assert.equal(QUEUE_HEAD_ROUTE.test("/queue/head/1"), false);
+});
+
 test("an unknown PR, a withdrawn scope and missing objects", async () => {
   const scope = "a".repeat(64);
   const unknown = await queuePr(reader(published(scope)), scope, "12");
@@ -242,6 +340,12 @@ test("the Worker serves the page from R2 alone", async (t) => {
   const head = await mf.dispatchFetch("https://example.com/queue/pr/47708", { method: "HEAD" });
   assert.equal(head.status, 200);
   assert.equal((await mf.dispatchFetch("https://example.com/queue/pr/x")).status, 404);
+  const headPage = await mf.dispatchFetch("https://example.com/queue/head");
+  assert.equal(headPage.status, 200);
+  assert.match(await headPage.text(), /Merge queue \(gerat\): head batch/);
+  const headData = await (await mf.dispatchFetch("https://example.com/queue/head.json")).json();
+  assert.equal(headData.schema, "tauceti.operations.queue-head/v1");
+  assert.equal(headData.head_batch, "1443");
   const forgejo = await mf.dispatchFetch("https://example.com/queue/pr/47708?forge=forgejo");
   assert.equal(forgejo.status, 200);
   const forgejoText = await forgejo.text();

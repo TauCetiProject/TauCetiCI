@@ -13,7 +13,17 @@ import {
 import { validTelemetry } from "./model";
 import { compactEvent } from "./policy";
 import { verifyPublisher, verifyProgress } from "./oidc";
-import { QUEUE_PR_ROUTE, escape, forgejoUnpublished, queuePr, renderForgejoUnpublished, renderQueuePr } from "./queue-pr";
+import {
+  QUEUE_HEAD_ROUTE,
+  QUEUE_PR_ROUTE,
+  escape,
+  forgejoUnpublished,
+  queueHead,
+  queuePr,
+  renderForgejoUnpublished,
+  renderQueueHead,
+  renderQueuePr,
+} from "./queue-pr";
 export { RunDirectory, FactPartition, DayAggregate } from "./storage";
 export { Control } from "./control";
 export { Operations } from "./operations";
@@ -211,12 +221,13 @@ async function handle(
       },
     );
   }
-  const queuePrMatch = QUEUE_PR_ROUTE.exec(path);
-  if (queuePrMatch && ["GET", "HEAD"].includes(request.method)) {
-    // A plain per-PR page built from the public operations objects alone.
-    const format = queuePrMatch[2] ? "json" : "html";
+  const queuePrMatch = QUEUE_PR_ROUTE.exec(path),
+    queueHeadMatch = QUEUE_HEAD_ROUTE.exec(path);
+  if ((queuePrMatch || queueHeadMatch) && ["GET", "HEAD"].includes(request.method)) {
+    // Plain per-PR and head pages built from the public operations objects alone.
+    const format = (queuePrMatch ? queuePrMatch[2] : queueHeadMatch![1]) ? "json" : "html";
     const forge = url.searchParams.get("forge");
-    if (forge !== null && forge !== "github") {
+    if (queuePrMatch && forge !== null && forge !== "github") {
       const view = forgejoUnpublished(queuePrMatch[1]);
       const known = forge === "forgejo";
       return new Response(
@@ -245,13 +256,13 @@ async function handle(
       };
       let result;
       try {
-        result = await queuePr(read, scope, queuePrMatch[1]);
+        result = queuePrMatch ? await queuePr(read, scope, queuePrMatch[1]) : await queueHead(read, scope);
       } catch (error) {
         console.warn("queue PR page read failed", error);
         result = { status: 503, view: { error: "Queue data could not be read" } };
       }
       response = new Response(
-        format === "json" ? JSON.stringify(result.view) : result.status === 200 ? renderQueuePr(result.view) : `<!doctype html><title>Merge queue</title><p>${escape(result.view.error)}. Try again shortly.</p>`,
+        format === "json" ? JSON.stringify(result.view) : result.status === 200 ? (queuePrMatch ? renderQueuePr : renderQueueHead)(result.view) : `<!doctype html><title>Merge queue</title><p>${escape(result.view.error)}. Try again shortly.</p>`,
         {
           status: result.status,
           headers: {
