@@ -178,6 +178,25 @@ publishes forge identity, `?forge=forgejo` returns a page saying Forgejo pull
 requests are not published yet, with the interactive link, rather than a record
 that may belong to a GitHub pull request.
 
+Both the PR page and `GET /queue/head` (`/queue/head.json`,
+`tauceti.operations.queue-head/v1`, built from the manifest and the queue object
+alone) list each open task on the head batch, and the PR page also each open task
+on a batch the PR is in: its kind, how long it has been open, its claim and
+submission counts and the time of the last submission, the current claim's worker
+alias and age, its newest releases (reason code, time and attempt length) and the
+batch's latest staging CI run. Each task has a state: `looping: N attempts
+rejected since the last submission` when at least three claims have been released
+since its last submission (or since it opened) without delivering work, `working`
+while a worker holds a live claim, and otherwise `waiting for a worker`. When the
+receiver's task collection is incomplete or a batch has more open tasks than the
+ten its summary carries (`open_task_count`), the pages say the list is
+incomplete rather than presenting it as every open task. The counts come from the queue
+publisher's `claim_history` on each open task record
+(`tauceti_queue.monitoring.claim_history` in TauCetiWorker); release reasons are
+published as codes, never as a worker's error text, and claim tokens are never
+published. Ages are measured to the snapshot's observation time. These pages read
+no object beyond the ones listed above, so their request cost is unchanged.
+
 Assets live at `/v1/ci/assets/<revision>/<filename>`. They are uploaded before the
 manifest pointer changes. Public reads use R2 only, support ETags and CORS, and
 carry no GitHub credentials. `/healthz` exposes service identity/version only.
