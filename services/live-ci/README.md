@@ -187,8 +187,10 @@ alias and age, its newest releases (reason code, time and attempt length) and th
 batch's latest staging CI run. Each task has a state: `looping: N attempts
 rejected since the last submission` when at least three claims have been released
 since its last submission (or since it opened) without delivering work, `working`
-while a worker holds it or a submission newer than every release is being
-checked, and otherwise `waiting for a worker`. The counts come from the queue
+while a worker holds a live claim, and otherwise `waiting for a worker`. When the
+receiver's task collection is incomplete or a batch has more open tasks than the
+ten its summary carries (`open_task_count`), the pages say the list is
+incomplete rather than presenting it as every open task. The counts come from the queue
 publisher's `claim_history` on each open task record
 (`tauceti_queue.monitoring.claim_history` in TauCetiWorker); release reasons are
 published as codes, never as a worker's error text, and claim tokens are never

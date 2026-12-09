@@ -35,6 +35,13 @@ function count(value: any): number | null {
   return Number.isSafeInteger(value) && value >= 0 ? value : null;
 }
 
+/** Milliseconds since the epoch, or null. Timestamps are compared as instants, never as strings:
+ * the publisher writes an optional fractional part, so string order is not time order. */
+function instant(value: any): number | null {
+  const t = typeof value === "string" ? Date.parse(value) : NaN;
+  return Number.isFinite(t) ? t : null;
+}
+
 function seconds(from: any, to: any): number | null {
   const start = Date.parse(from),
     end = Date.parse(to);
@@ -46,19 +53,21 @@ function seconds(from: any, to: any): number | null {
  * `claim_history`) and the snapshot's active claims, both already in the queue object. Ages are
  * measured to the snapshot's observation time, not the time of the request.
  * `state` is `looping` when at least LOOPING_RELEASES claims have been released since the last
- * submission (or since the task opened) without delivering work, `working` while a claim is held
- * or a submission is newer than every release, and otherwise `waiting` for a worker.
+ * submission (or since the task opened) without delivering work, `working` while a live claim is
+ * held, and otherwise `waiting` for a worker. A submission newer than the newest release does not
+ * make a task `working`: a checkpoint is recorded with its release's time and a late submission can
+ * be rejected after its claim expired, so only a live claim says a worker is on it.
  */
 export function taskAttempts(task: any, claims: any[], latestAttempt: any, observedAt: string | null) {
   const history = task.claim_history && typeof task.claim_history === "object" ? task.claim_history : null;
+  const observed = instant(observedAt);
   const claim = claims
-    .filter(
-      (c: any) =>
-        c &&
-        String(c.task_id) === String(task.id) &&
-        !(observedAt && typeof c.expires_at === "string" && c.expires_at <= observedAt),
-    )
-    .sort((a: any, b: any) => String(b.created_at || "").localeCompare(String(a.created_at || "")))[0];
+    .filter((c: any) => {
+      if (!c || String(c.task_id) !== String(task.id)) return false;
+      const expires = instant(c.expires_at);
+      return !(observed !== null && expires !== null && expires <= observed);
+    })
+    .sort((a: any, b: any) => (instant(b.created_at) ?? -Infinity) - (instant(a.created_at) ?? -Infinity))[0];
   const releases = Array.isArray(history?.recent_releases)
     ? history.recent_releases.map((r: any) => ({
         reason: str(r.reason),
@@ -69,7 +78,6 @@ export function taskAttempts(task: any, claims: any[], latestAttempt: any, obser
     : [];
   const looping = count(history?.releases_since_submission);
   const lastSubmission = str(history?.last_submission_at);
-  const newestRelease = releases[0]?.released_at || null;
   let state: string, summary: string;
   if (!history) {
     state = claim ? "working" : "unknown";
@@ -81,9 +89,6 @@ export function taskAttempts(task: any, claims: any[], latestAttempt: any, obser
   } else if (claim) {
     state = "working";
     summary = (count(history.claims) ?? 0) <= 1 ? "working (first attempt)" : "working";
-  } else if (lastSubmission && (!newestRelease || lastSubmission >= newestRelease)) {
-    state = "working";
-    summary = "working: a submission is being checked";
   } else {
     state = "waiting";
     summary = "waiting for a worker";
@@ -120,10 +125,26 @@ export function taskAttempts(task: any, claims: any[], latestAttempt: any, obser
   };
 }
 
+/** The receiver publishes at most this many open tasks per batch summary. */
+const PUBLISHED_TASKS = 10;
+
 function openTasks(batch: any, claims: any[], observedAt: string | null) {
   return (Array.isArray(batch?.active_tasks) ? batch.active_tasks : [])
     .filter((t: any) => t && t.state === "open")
     .map((t: any) => taskAttempts(t, claims, batch.latest_attempt || null, observedAt));
+}
+
+/**
+ * Whether a batch's published open tasks are all of them: false when the receiver's task
+ * collection is incomplete (a retention eviction or a partial snapshot) or the batch has more open
+ * tasks than its summary carries. `open_task_count` is null when the summary does not say.
+ */
+export function taskCoverage(batch: any, queue: any) {
+  const shown = Array.isArray(batch?.active_tasks) ? batch.active_tasks.length : 0;
+  const total = count(batch?.open_task_count);
+  const collection = queue?.collection_complete?.tasks !== false && queue?.coverage !== "partial";
+  const all = total !== null ? total <= shown : shown < PUBLISHED_TASKS;
+  return { tasks_complete: !!batch && collection && all, open_task_count: total };
 }
 
 function batchSummary(batch: any) {
@@ -222,6 +243,7 @@ export async function queuePr(read: PublicReader, scope: string, pr: string): Pr
           place_in_line: place < 0 ? null : place,
           ahead: place < 0 ? [] : order.slice(0, place),
           open_tasks: openTasks(summaries.get(id), claims, observed),
+          ...taskCoverage(summaries.get(id), queue),
         }
       : { id, state: null, place_in_line: null, ahead: [], open_tasks: [] };
   };
@@ -266,6 +288,7 @@ export async function queuePr(read: PublicReader, scope: string, pr: string): Pr
       canonical_sha: str(queue.canonical_sha),
       head_batch: head,
       head_tasks: head ? openTasks(summaries.get(head), claims, observed) : [],
+      ...(head ? headCoverage(taskCoverage(summaries.get(head), queue)) : {}),
       batches_truncated: batchesTruncated,
       line: order,
       line_note:
@@ -280,6 +303,21 @@ export async function queuePr(read: PublicReader, scope: string, pr: string): Pr
 }
 
 /** The head batch and its open tasks: the manifest and the queue object, nothing else. */
+function headCoverage(c: { tasks_complete: boolean; open_task_count: number | null }) {
+  return { head_tasks_complete: c.tasks_complete, head_open_task_count: c.open_task_count };
+}
+
+/** What to say about a task list that may not be all of the batch's open tasks. */
+function partialNote(complete: any, shown: number, total: any): string {
+  if (complete !== false) return "";
+  const of = typeof total === "number" && total > shown ? `${shown} of ${total}` : `${shown}`;
+  return `<p class="note">The published task data is incomplete: showing ${escape(of)} open tasks; there may be more.</p>`;
+}
+
+function noTasks(complete: any): string {
+  return complete === false ? "<p>No open tasks published; the published task data is incomplete.</p>" : "<p>No open tasks.</p>";
+}
+
 export async function queueHead(read: PublicReader, scope: string): Promise<QueuePrResult> {
   const manifest = await read("/v1/operations/manifest.json");
   if (!manifest) return { status: 503, view: { error: "Queue data is not published yet" } };
@@ -300,6 +338,7 @@ export async function queueHead(read: PublicReader, scope: string): Promise<Queu
       head_batch: head ? String(head.id) : null,
       batch: head ? batchSummary(head) : null,
       head_tasks: head ? openTasks(head, Array.isArray(queue.claims) ? queue.claims : [], observed) : [],
+      ...(head ? headCoverage(taskCoverage(head, queue)) : {}),
       line: order,
       interactive_url: INTERACTIVE.replace("?pr=", ""),
     },
@@ -394,7 +433,7 @@ export function renderTasks(tasks: any[]): string {
 }
 
 const TASK_NOTE =
-  "A task is looping when at least three claims have been released since its last submission (or since it opened) without delivering work; it is working while a worker holds it or a submission is being checked, and otherwise waiting for a worker. Workers are named by an alias. Ages are measured to the time the queue data was observed.";
+  "A task is looping when at least three claims have been released since its last submission (or since it opened) without delivering work; it is working while a worker holds it, and otherwise waiting for a worker. Workers are named by an alias. Ages are measured to the time the queue data was observed.";
 
 export function renderQueuePr(view: any): string {
   const title = `Merge queue (gerat): PR #${view.pr}`;
@@ -436,7 +475,7 @@ export function renderQueuePr(view: any): string {
         line += ` Latest staging CI attempt ${escape(attempt.id || "?")}: ${escape(attempt.conclusion || attempt.outcome || attempt.status || "unknown")}${attempt.url ? " (" + a("run", attempt.url) + ")" : ""}.`;
       if (m.explanation) line += `<br><span class="note">${escape(m.explanation)}</span>`;
       if (b && b.open_tasks?.length && !m.removed && !m.withdrawn && !m.landed_at)
-        line += `<br>Open tasks on this batch:${renderTasks(b.open_tasks)}`;
+        line += `<br>Open tasks on this batch:${renderTasks(b.open_tasks)}${partialNote(b.tasks_complete, b.open_tasks.length, b.open_task_count)}`;
       out.push(line + "</li>");
     }
     if (!pr.members.length) out.push("<li>Not in a staging batch.</li>");
@@ -447,8 +486,8 @@ export function renderQueuePr(view: any): string {
     view.head_batch
       ? `<h3>Head batch ${escape(view.head_batch)}</h3>` +
           (view.head_tasks?.length
-            ? `<p>Open tasks:</p>${renderTasks(view.head_tasks)}<p class="note">${escape(TASK_NOTE)}</p>`
-            : "<p>No open tasks.</p>")
+            ? `<p>Open tasks:</p>${renderTasks(view.head_tasks)}${partialNote(view.head_tasks_complete, view.head_tasks.length, view.head_open_task_count)}<p class="note">${escape(TASK_NOTE)}</p>`
+            : noTasks(view.head_tasks_complete))
       : "",
     view.batches_truncated ? `<p class="note">Details of some older batches were not read; see the interactive view.</p>` : "",
     `<p class="note">${escape(view.forge_note)} The pull request's live head is not part of this data: a commit pushed after the accepted revision does not land with its batch.</p>`,
@@ -474,7 +513,11 @@ export function renderQueueHead(view: any): string {
             : "") +
           "</p>"
       : "<p>No batch is the head.</p>",
-    b ? (view.head_tasks.length ? `<h2>Open tasks</h2>${renderTasks(view.head_tasks)}` : "<p>No open tasks.</p>") : "",
+    b
+      ? view.head_tasks.length
+        ? `<h2>Open tasks</h2>${renderTasks(view.head_tasks)}${partialNote(view.head_tasks_complete, view.head_tasks.length, view.head_open_task_count)}`
+        : noTasks(view.head_tasks_complete)
+      : "",
     `<p class="note">${escape(TASK_NOTE)}</p>`,
     `<p>Batches in the order they are expected to land: ${escape(view.line.join(", ") || "none")}. One pull request's place: <code>/queue/pr/&lt;number&gt;</code>.</p>`,
     `<p class="note">Machine-readable: ${a("/queue/head.json", "https://ci-data.taucetiproject.org/queue/head.json")}.</p>`,

@@ -235,7 +235,9 @@ test("open tasks on the head say whether they are working, looping or waiting", 
   assert.equal(byId["2166"].summary, "working (first attempt)");
   assert.equal(byId["2167"].state, "waiting");
   assert.equal(byId["2167"].current_claim, null);
-  assert.equal(byId["2168"].summary, "working: a submission is being checked");
+  // A submission newer than every release but no live claim: the controller has already handled
+  // it (a checkpoint shares its release's time, a late result is rejected), so nothing is working.
+  assert.equal(byId["2168"].state, "waiting");
   const html = renderQueuePr(view);
   assert.match(html, /<h3>Head batch 1443<\/h3>/);
   assert.match(html, /Task 2165 \(repair\): looping: 48 attempts rejected since the task opened/);
@@ -270,6 +272,81 @@ test("a task without published history is shown without a guessed state", () => 
   const escaped = taskAttempts(task(2, { ...looping, recent_releases: [{ reason: "<b>x</b>" }] }), [], null, null);
   assert.equal(escaped.open_seconds, null);
   assert.equal(escaped.recent_releases[0].reason, "<b>x</b>");
+});
+
+test("a checkpoint or a late rejected submission without a live claim is not working", () => {
+  const observed = "2026-11-30T02:15:49Z";
+  const checkpoint = taskAttempts(
+    task(1, { claims: 2, submissions: 1, last_submission_at: "2026-11-30T02:00:00Z", releases_since_submission: 0, recent_releases: [{ reason: "repair-checkpoint", claimed_at: "2026-11-30T01:30:00Z", released_at: "2026-11-30T02:00:00Z" }] }),
+    [],
+    null,
+    observed,
+  );
+  assert.equal(checkpoint.state, "waiting");
+  const late = taskAttempts(
+    task(2, { claims: 2, submissions: 1, last_submission_at: "2026-11-30T02:10:00Z", releases_since_submission: 1, recent_releases: [{ reason: "expired", claimed_at: "2026-11-30T01:00:00Z", released_at: "2026-11-30T02:00:00Z" }] }),
+    [],
+    null,
+    observed,
+  );
+  assert.equal(late.state, "waiting");
+});
+
+test("claim expiry and order compare instants, not strings", () => {
+  const history = { claims: 1, submissions: 0, last_submission_at: null, releases_since_submission: 0, recent_releases: [] };
+  // "12:06:00Z" sorts after "12:06:00.100000Z" as a string but is earlier.
+  const expired = taskAttempts(task(1, history), [{ task_id: "1", worker: "w", created_at: "2026-11-30T11:00:00Z", expires_at: "2026-11-30T12:06:00Z" }], null, "2026-11-30T12:06:00.100000Z");
+  assert.equal(expired.current_claim, null);
+  assert.equal(expired.state, "waiting");
+  const atObservation = taskAttempts(task(1, history), [{ task_id: "1", worker: "w", created_at: "2026-11-30T11:00:00Z", expires_at: "2026-11-30T12:06:00.000Z" }], null, "2026-11-30T12:06:00Z");
+  assert.equal(atObservation.current_claim, null);
+  const live = taskAttempts(task(1, history), [{ task_id: "1", worker: "w", created_at: "2026-11-30T11:00:00Z", expires_at: "2026-11-30T12:06:00.200000Z" }], null, "2026-11-30T12:06:00.100000Z");
+  assert.equal(live.state, "working");
+  const newest = taskAttempts(
+    task(1, history),
+    [
+      { task_id: "1", worker: "older", created_at: "2026-11-30T12:00:00.500000Z", expires_at: "2026-11-30T13:00:00Z" },
+      { task_id: "1", worker: "newer", created_at: "2026-11-30T12:00:01Z", expires_at: "2026-11-30T13:00:00Z" },
+    ],
+    null,
+    "2026-11-30T12:06:00Z",
+  );
+  assert.equal(newest.current_claim.worker, "newer");
+});
+
+test("an incomplete task list is never shown as complete", async () => {
+  const scope = "a".repeat(64);
+  const history = { claims: 1, submissions: 0, last_submission_at: null, releases_since_submission: 0, recent_releases: [] };
+  // More open tasks than the summary carries.
+  let objects = published(scope);
+  let queue = objects.get(`/v1/operations/objects/${scope}/${hex(1)}.json`);
+  queue.batches[0].active_tasks = Array.from({ length: 10 }, (_, i) => task(3000 + i, history));
+  queue.batches[0].open_task_count = 12;
+  let head = await queueHead(reader(objects), scope);
+  assert.equal(head.view.head_tasks_complete, false);
+  assert.equal(head.view.head_open_task_count, 12);
+  assert.match(renderQueueHead(head.view), /showing 10 of 12 open tasks; there may be more/);
+  // An older summary without the count, at the cap.
+  delete queue.batches[0].open_task_count;
+  head = await queueHead(reader(objects), scope);
+  assert.equal(head.view.head_tasks_complete, false);
+  // The task collection lost records to retention: even an empty list is qualified.
+  objects = published(scope);
+  queue = objects.get(`/v1/operations/objects/${scope}/${hex(1)}.json`);
+  queue.batches[0].active_tasks = [];
+  queue.collection_complete = { tasks: false };
+  head = await queueHead(reader(objects), scope);
+  assert.equal(head.view.head_tasks_complete, false);
+  assert.match(renderQueueHead(head.view), /No open tasks published; the published task data is incomplete/);
+  const pr = await queuePr(reader(objects), scope, "47708");
+  assert.equal(pr.view.head_tasks_complete, false);
+  assert.match(renderQueuePr(pr.view), /No open tasks published; the published task data is incomplete/);
+  // A complete list says so plainly.
+  queue.collection_complete = { tasks: true };
+  queue.batches[0].open_task_count = 0;
+  head = await queueHead(reader(objects), scope);
+  assert.equal(head.view.head_tasks_complete, true);
+  assert.match(renderQueueHead(head.view), /<p>No open tasks\.<\/p>/);
 });
 
 test("the head route", () => {

@@ -1197,6 +1197,7 @@ export class Operations {
               BigInt(a.id) > BigInt(b.id) ? -1 : 1,
             )[0] || null,
           active_tasks: tasks.filter((t) => t.state === "open").slice(0, 10),
+          open_task_count: tasks.filter((t) => t.state === "open").length,
         });
       },
     );
@@ -1313,6 +1314,7 @@ export class Operations {
         ...b,
         latest_attempt: cached.get("batch:" + b.id).latest_attempt,
         active_tasks: cached.get("batch:" + b.id).active_tasks,
+        open_task_count: cached.get("batch:" + b.id).open_task_count,
         detail: cached.get("batch:" + b.id).detail,
       })),
       counts: {
