@@ -13,7 +13,7 @@ const code = await build({
   format: "esm",
   write: false,
 });
-const { queuePr, queueHead, renderQueuePr, renderQueueHead, taskAttempts, QUEUE_PR_ROUTE, QUEUE_HEAD_ROUTE } = await import(
+const { queuePr, queueHead, renderQueuePr, renderQueueHead, renderTasks, taskAttempts, QUEUE_PR_ROUTE, QUEUE_HEAD_ROUTE } = await import(
   "data:text/javascript;base64," + Buffer.from(code.outputFiles[0].text).toString("base64")
 );
 
@@ -314,6 +314,20 @@ test("claim expiry and order compare instants, not strings", () => {
   assert.equal(newest.current_claim.worker, "newer");
 });
 
+test("a claim whose expiry or observation time is unknown is not live, and microseconds count", () => {
+  const history = { claims: null, submissions: null, last_submission_at: "2026-11-30T01:00:00Z", releases_since_submission: 0, recent_releases: [] };
+  const claim = (expires_at) => [{ task_id: "1", worker: "w", created_at: "2026-11-30T11:00:00Z", expires_at }];
+  assert.equal(taskAttempts(task(1, history), claim(undefined), null, "2026-11-30T12:00:00Z").current_claim, null);
+  assert.equal(taskAttempts(task(1, history), claim("2026-11-30T13:00:00Z"), null, null).current_claim, null);
+  // Same millisecond, later microsecond: still live.
+  assert.notEqual(taskAttempts(task(1, history), claim("2026-11-30T12:06:00.100999Z"), null, "2026-11-30T12:06:00.100001Z").current_claim, null);
+  assert.equal(taskAttempts(task(1, history), claim("2026-11-30T12:06:00.100001Z"), null, "2026-11-30T12:06:00.100999Z").current_claim, null);
+  // An unknown claim count is not a first attempt; the last submission still shows.
+  const view = taskAttempts(task(1, history), claim("2026-11-30T13:00:00Z"), null, "2026-11-30T12:00:00Z");
+  assert.equal(view.summary, "working");
+  assert.match(renderTasks([view]), /Last submission 2026-11-30T01:00:00Z\./);
+});
+
 test("an incomplete task list is never shown as complete", async () => {
   const scope = "a".repeat(64);
   const history = { claims: 1, submissions: 0, last_submission_at: null, releases_since_submission: 0, recent_releases: [] };
@@ -341,6 +355,12 @@ test("an incomplete task list is never shown as complete", async () => {
   const pr = await queuePr(reader(objects), scope, "47708");
   assert.equal(pr.view.head_tasks_complete, false);
   assert.match(renderQueuePr(pr.view), /No open tasks published; the published task data is incomplete/);
+  // A member of a batch with no published tasks is told the data is incomplete too.
+  const shard = objects.get(`/v1/operations/objects/${scope}/${hex(1000 + (47708 % 64))}.json`);
+  shard.prs[repo + "#47708"].members[0].batch_id = "1443";
+  const member = await queuePr(reader(objects), scope, "47708");
+  assert.equal(member.view.batches["1443"].tasks_complete, false);
+  assert.match(renderQueuePr(member.view), /No open tasks published for this batch; the published task data is incomplete/);
   // A complete list says so plainly.
   queue.collection_complete = { tasks: true };
   queue.batches[0].open_task_count = 0;

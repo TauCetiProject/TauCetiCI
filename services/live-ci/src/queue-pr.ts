@@ -35,11 +35,16 @@ function count(value: any): number | null {
   return Number.isSafeInteger(value) && value >= 0 ? value : null;
 }
 
-/** Milliseconds since the epoch, or null. Timestamps are compared as instants, never as strings:
- * the publisher writes an optional fractional part, so string order is not time order. */
-function instant(value: any): number | null {
-  const t = typeof value === "string" ? Date.parse(value) : NaN;
-  return Number.isFinite(t) ? t : null;
+/** Microseconds since the epoch, or null. Timestamps are compared as instants, never as strings:
+ * the publisher writes an optional fractional part (up to microseconds), so string order is not
+ * time order, and `Date.parse` alone would drop the digits past the millisecond. */
+function instant(value: any): bigint | null {
+  if (typeof value !== "string") return null;
+  const m = /^(.*T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?(Z|[+-]\d{2}:\d{2})$/.exec(value);
+  const base = Date.parse(m ? m[1] + m[3] : value);
+  if (!Number.isFinite(base)) return null;
+  const fraction = m && m[2] ? BigInt((m[2] + "000000").slice(0, 6)) : 0n;
+  return BigInt(base) * 1000n + fraction;
 }
 
 function seconds(from: any, to: any): number | null {
@@ -60,14 +65,17 @@ function seconds(from: any, to: any): number | null {
  */
 export function taskAttempts(task: any, claims: any[], latestAttempt: any, observedAt: string | null) {
   const history = task.claim_history && typeof task.claim_history === "object" ? task.claim_history : null;
+  // A claim is live only when its expiry is known and after the observation; one whose times
+  // cannot be read is not counted as anyone working.
   const observed = instant(observedAt);
+  const created = (c: any) => instant(c.created_at) ?? -1n;
   const claim = claims
     .filter((c: any) => {
       if (!c || String(c.task_id) !== String(task.id)) return false;
       const expires = instant(c.expires_at);
-      return !(observed !== null && expires !== null && expires <= observed);
+      return observed !== null && expires !== null && expires > observed;
     })
-    .sort((a: any, b: any) => (instant(b.created_at) ?? -Infinity) - (instant(a.created_at) ?? -Infinity))[0];
+    .sort((a: any, b: any) => (created(b) > created(a) ? 1 : created(b) < created(a) ? -1 : 0))[0];
   const releases = Array.isArray(history?.recent_releases)
     ? history.recent_releases.map((r: any) => ({
         reason: str(r.reason),
@@ -88,7 +96,7 @@ export function taskAttempts(task: any, claims: any[], latestAttempt: any, obser
     if (claim) summary += "; another attempt is running";
   } else if (claim) {
     state = "working";
-    summary = (count(history.claims) ?? 0) <= 1 ? "working (first attempt)" : "working";
+    summary = count(history.claims) === 1 ? "working (first attempt)" : "working";
   } else {
     state = "waiting";
     summary = "waiting for a worker";
@@ -245,7 +253,7 @@ export async function queuePr(read: PublicReader, scope: string, pr: string): Pr
           open_tasks: openTasks(summaries.get(id), claims, observed),
           ...taskCoverage(summaries.get(id), queue),
         }
-      : { id, state: null, place_in_line: null, ahead: [], open_tasks: [] };
+      : { id, state: null, place_in_line: null, ahead: [], open_tasks: [], tasks_complete: false, open_task_count: null };
   };
   const prs = records.map((record: any) => ({
     repository: record.repository,
@@ -405,6 +413,7 @@ export function renderTasks(tasks: any[]): string {
           (t.last_submission_at ? `, the last ${escape(t.last_submission_at)}` : "") +
           ".",
       );
+    else if (t.last_submission_at) parts.push(` Last submission ${escape(t.last_submission_at)}.`);
     parts.push(
       t.current_claim
         ? ` Current claim: ${escape(t.current_claim.worker || "unknown worker")}, running ${escape(duration(t.current_claim.seconds))} (claimed ${escape(t.current_claim.claimed_at || "unknown")}).`
@@ -474,8 +483,12 @@ export function renderQueuePr(view: any): string {
       if (attempt)
         line += ` Latest staging CI attempt ${escape(attempt.id || "?")}: ${escape(attempt.conclusion || attempt.outcome || attempt.status || "unknown")}${attempt.url ? " (" + a("run", attempt.url) + ")" : ""}.`;
       if (m.explanation) line += `<br><span class="note">${escape(m.explanation)}</span>`;
-      if (b && b.open_tasks?.length && !m.removed && !m.withdrawn && !m.landed_at)
-        line += `<br>Open tasks on this batch:${renderTasks(b.open_tasks)}${partialNote(b.tasks_complete, b.open_tasks.length, b.open_task_count)}`;
+      if (b && !m.removed && !m.withdrawn && !m.landed_at) {
+        if (b.open_tasks?.length)
+          line += `<br>Open tasks on this batch:${renderTasks(b.open_tasks)}${partialNote(b.tasks_complete, b.open_tasks.length, b.open_task_count)}`;
+        else if (b.tasks_complete === false && !b.landed_at)
+          line += `<br><span class="note">No open tasks published for this batch; the published task data is incomplete.</span>`;
+      }
       out.push(line + "</li>");
     }
     if (!pr.members.length) out.push("<li>Not in a staging batch.</li>");
