@@ -1854,6 +1854,81 @@ test("host scopes, permanent identities and stale-source evidence reject arbitra
   );
 });
 
+test("worker task counts and kernel-named drive rates are published; other drive names are rejected", async (t) => {
+  const r = runtime(t),
+    machine = "a".repeat(32);
+  globalThis.__operationsTestEnv.OPERATIONS_PUBLIC_HOSTS = JSON.stringify([
+    { machine_id: machine, alias: "yael" },
+  ]);
+  const drive = (device) => ({
+    device,
+    writes_per_second: 120.5,
+    write_mib_per_second: 3.2,
+    write_latency_ms: 0.418,
+    reads_per_second: 0,
+    read_mib_per_second: 0,
+    read_latency_ms: null,
+    utilization: 0.25,
+    in_flight: 2,
+  });
+  const host = {
+    ...observedHost(machine),
+    worker_tasks: {
+      current: 4100,
+      maximum: null,
+      peak: 6666,
+      rejected: 3,
+      new_rejections: 0,
+      sample_seconds: 15.02,
+      last_rejection_at: 1797400000.5,
+    },
+    drive_io: {
+      observed_at: new Date(Date.now() - 60000).toISOString().replace(/\.\d+Z$/, "Z"),
+      interval_seconds: 60.1,
+      drives: ["nvme0n1", "sda", "md127", "dm-0", "dm-10000", "md1048575", "sdaaa", null].map(drive),
+    },
+  };
+  let sequence = 0;
+  const frame = (h) => ({
+    schema: "tauceti.operations.hosts-update/v1",
+    source: { ...seed.source, sequence: ++sequence },
+    observed_at: new Date(Date.now()).toISOString(),
+    hosts: [h],
+  });
+  const changes = [
+    (h) => { h.worker_tasks.current = 1.5; },
+    (h) => { h.worker_tasks.rejected = -1; },
+    (h) => { h.worker_tasks.peak = "6666"; },
+    (h) => { h.drive_io.drives[0].device = "nvme0n1p2"; },
+    (h) => { h.drive_io.drives[0].device = "/dev/disk/by-id/nvme-Samsung_SSD_990_S7KG"; },
+    (h) => { h.drive_io.drives[0].device = "loop0"; },
+    (h) => { h.drive_io.drives[0].device = "dm-0001"; },
+    (h) => { h.drive_io.drives[0].write_latency_ms = 1e19; },
+    (h) => { h.drive_io.observed_at = "2026-12-01 (private serial 123)"; },
+    (h) => { h.drive_io.drives[0].utilization = 1.5; },
+    (h) => { h.drive_io.drives[0].in_flight = 0.5; },
+    (h) => { h.drive_io.drives[0].write_latency_ms = "slow"; },
+    (h) => { h.drive_io.observed_at = "yesterday"; },
+    (h) => { h.drive_io.drives = Array.from({ length: 33 }, () => drive("sda")); },
+  ];
+  for (const change of changes) {
+    const bad = structuredClone(host);
+    change(bad);
+    assert.equal((await r.request("/host", frame(bad))).status, 400, change.toString());
+  }
+  const extra = structuredClone(host);
+  extra.worker_tasks.cgroup = "/PRIVATE/cgroup";
+  extra.drive_io.drives[0].serial = "PRIVATE";
+  assert.equal((await r.request("/host", frame(extra))).status, 200);
+  await r.flush();
+  const published = r.object(r.manifest().domains.hosts).hosts[0];
+  assert.deepEqual(published.worker_tasks, host.worker_tasks);
+  assert.deepEqual(published.drive_io, host.drive_io);
+  assert.ok(!JSON.stringify(published).includes("PRIVATE"));
+  const unknown = { ...structuredClone(host), drive_io: null };
+  assert.equal((await r.request("/host", frame(unknown))).status, 200);
+});
+
 test("shared pilot report exposes bounded public metrics without private snapshot or outcome paths", async (t) => {
   const r = runtime(t),
     report = JSON.parse(
