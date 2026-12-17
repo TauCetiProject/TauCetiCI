@@ -32,6 +32,17 @@ export function publicHosts(raw: string | undefined): PublicHost[] {
   }
   return rows;
 }
+const DEVICE = /^(nvme\d{1,3}n\d{1,3}|sd[a-z]{1,3}|vd[a-z]{1,3}|xvd[a-z]{1,3}|md\d{1,4}|dm-\d{1,4})$/;
+const DRIVE_RATES = [
+  "writes_per_second",
+  "write_mib_per_second",
+  "write_latency_ms",
+  "reads_per_second",
+  "read_mib_per_second",
+  "read_latency_ms",
+  "utilization",
+  "in_flight",
+];
 function stamp(v: unknown) {
   if (
     v !== null &&
@@ -66,7 +77,7 @@ export function hostFrame(value: any, registry: PublicHost[]) {
   for (const host of value.hosts) {
     object(
       host,
-      "machine_id alias observed_at transport_at connected coverage source_revision controller_error ci_enabled workers_enabled ci_max_jobs worker_limit resources cpu_idle_fraction memory_pressure compiler slots workers slots_truncated workers_truncated admission activity capacity_context worker_memory worker_admission ci_cooldown",
+      "machine_id alias observed_at transport_at connected coverage source_revision controller_error ci_enabled workers_enabled ci_max_jobs worker_limit resources cpu_idle_fraction memory_pressure compiler slots workers slots_truncated workers_truncated admission activity capacity_context worker_memory worker_tasks worker_admission ci_cooldown drive_io",
     );
     if (
       !registry.some(
@@ -95,6 +106,30 @@ export function hostFrame(value: any, registry: PublicHost[]) {
     if (host.worker_memory !== undefined) {
       object(host.worker_memory, "working_set charged maximum high swap oom_kill stall_some stall_full");
       for (const value of Object.values(host.worker_memory)) num(value);
+    }
+    if (host.worker_tasks !== undefined) {
+      const t = host.worker_tasks;
+      object(t, "current maximum peak rejected new_rejections sample_seconds last_rejection_at");
+      for (const k of ["current", "maximum", "peak", "rejected", "new_rejections"])
+        if (t[k] !== null) integer(t[k]);
+      num(t.sample_seconds);
+      num(t.last_rejection_at);
+    }
+    if (host.drive_io !== undefined && host.drive_io !== null) {
+      const d = host.drive_io;
+      object(d, "observed_at interval_seconds drives");
+      stamp(d.observed_at);
+      num(d.interval_seconds);
+      if (!Array.isArray(d.drives) || d.drives.length > 32) throw new Error("Invalid drive list");
+      for (const drive of d.drives) {
+        object(drive, "device " + DRIVE_RATES.join(" "));
+        // Kernel names of whole drives and arrays only, as tauceti_fleet.drive_io samples them.
+        if (drive.device !== null && (typeof drive.device !== "string" || !DEVICE.test(drive.device)))
+          throw new Error("Invalid drive name");
+        for (const k of DRIVE_RATES) num(drive[k]);
+        if (drive.in_flight !== null) integer(drive.in_flight);
+        if (drive.utilization !== null && drive.utilization > 1) throw new Error("Invalid drive utilization");
+      }
     }
     if (host.worker_admission !== undefined) {
       object(host.worker_admission, "state reason");
