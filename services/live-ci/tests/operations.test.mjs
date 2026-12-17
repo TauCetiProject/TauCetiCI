@@ -1883,9 +1883,9 @@ test("worker task counts and kernel-named drive rates are published; other drive
       last_rejection_at: 1797400000.5,
     },
     drive_io: {
-      observed_at: new Date(Date.now() - 60000).toISOString(),
+      observed_at: new Date(Date.now() - 60000).toISOString().replace(/\.\d+Z$/, "Z"),
       interval_seconds: 60.1,
-      drives: ["nvme0n1", "sda", "md127", "dm-0", null].map(drive),
+      drives: ["nvme0n1", "sda", "md127", "dm-0", "dm-10000", "md1048575", "sdaaa", null].map(drive),
     },
   };
   let sequence = 0;
@@ -1902,6 +1902,9 @@ test("worker task counts and kernel-named drive rates are published; other drive
     (h) => { h.drive_io.drives[0].device = "nvme0n1p2"; },
     (h) => { h.drive_io.drives[0].device = "/dev/disk/by-id/nvme-Samsung_SSD_990_S7KG"; },
     (h) => { h.drive_io.drives[0].device = "loop0"; },
+    (h) => { h.drive_io.drives[0].device = "dm-0001"; },
+    (h) => { h.drive_io.drives[0].write_latency_ms = 1e19; },
+    (h) => { h.drive_io.observed_at = "2026-12-01 (private serial 123)"; },
     (h) => { h.drive_io.drives[0].utilization = 1.5; },
     (h) => { h.drive_io.drives[0].in_flight = 0.5; },
     (h) => { h.drive_io.drives[0].write_latency_ms = "slow"; },

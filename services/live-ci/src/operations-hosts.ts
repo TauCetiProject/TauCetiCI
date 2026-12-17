@@ -32,7 +32,9 @@ export function publicHosts(raw: string | undefined): PublicHost[] {
   }
   return rows;
 }
-const DEVICE = /^(nvme\d{1,3}n\d{1,3}|sd[a-z]{1,3}|vd[a-z]{1,3}|xvd[a-z]{1,3}|md\d{1,4}|dm-\d{1,4})$/;
+const DEVICE = /^(nvme(0|[1-9]\d{0,3})n[1-9]\d{0,4}|(sd|vd|xvd)[a-z]{1,4}|md(0|[1-9]\d{0,6})|dm-(0|[1-9]\d{0,6}))$/;
+// The exact form Fleet's monitoring.stamp() publishes, so no text rides along with a date.
+const UTC = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?Z$/;
 const DRIVE_RATES = [
   "writes_per_second",
   "write_mib_per_second",
@@ -119,6 +121,7 @@ export function hostFrame(value: any, registry: PublicHost[]) {
       const d = host.drive_io;
       object(d, "observed_at interval_seconds drives");
       stamp(d.observed_at);
+      if (d.observed_at !== null && !UTC.test(d.observed_at)) throw new Error("Invalid time");
       num(d.interval_seconds);
       if (!Array.isArray(d.drives) || d.drives.length > 32) throw new Error("Invalid drive list");
       for (const drive of d.drives) {
