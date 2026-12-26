@@ -26,7 +26,7 @@ function context(t) {
         if (statement.columns().length) rows = statement.all(...values);
         else statement.run(...values);
       }
-      return { toArray: () => rows, one: () => {
+      return { [Symbol.iterator]: () => rows[Symbol.iterator](), toArray: () => rows, one: () => {
         assert.equal(rows.length, 1); return rows[0];
       } };
     } },

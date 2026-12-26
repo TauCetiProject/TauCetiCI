@@ -17,6 +17,7 @@ import {
 import { call, json, now, type Env } from "./types";
 import { publicJob } from "./operations-jobs";
 import { backlogSnapshot, queuedHours } from "./operations-backlog";
+import { fleetSnapshot, FLEET_REPO, requestedFleetLabels } from "./operations-fleet";
 import { ActivityIndex } from "./operations-activity";
 import { retained } from "./policy";
 const REFRESH_SECONDS = 300;
@@ -126,8 +127,17 @@ export class FactPartition {
       if (next.kind === "unknown") next.kind = old.kind;
       if (!next.runnerName) next.runnerName = old.runnerName;
       if (!next.runnerId) next.runnerId = old.runnerId;
+      // Preserve execution evidence across sparse completions in either delivery order.
+      const other = next === old ? j : old;
+      if (next.status === "completed" && other.assigned && other.started &&
+          (other.status === "in_progress" || other.status === "completed")) {
+        next.assigned = true;
+        next.started ??= other.started;
+      }
       if (!next.checkRunId) next.checkRunId = old.checkRunId;
       if (!next.labels?.length) next.labels = old.labels;
+      const requested = requestedFleetLabels(next.labels);
+      const queueLabels = requested.length ? requested : requestedFleetLabels(other.labels);
       next.kind = reportingKind(next.kind, next.labels, next.runnerName);
       // Job identity is immutable even when its archived execution snapshot is
       // older. Learn a missing host without rolling back status or timings.
@@ -138,6 +148,9 @@ export class FactPartition {
         next.labels = j.labels;
         next.runnerName = j.runnerName || next.runnerName;
       }
+      // A host-only archive can enrich the runner without changing the requested queue.
+      if (queueLabels.length && !requestedFleetLabels(next.labels).length)
+        next.labels = [...(next.labels || []), ...queueLabels];
     }
     const after = contributions(run, next, clock),
       delta = difference(before ? JSON.parse(before.contribution) : [], after);
@@ -512,6 +525,7 @@ export class FactPartition {
       const pendingRuns = runs.filter(r => !actualRuns.has(r.id + "/" + r.attempt));
       return json({ schema: "tauceti.operations.partition/v1", partition: this.meta("partition"), revision: this.meta("operations_revision") || 0,
         backlog: backlogSnapshot(this.sql, now()),
+        fleet_pr: this.meta("partition")?.startsWith(FLEET_REPO + "/") ? fleetSnapshot(this.sql, now()) : undefined,
         received_at: this.meta("operations_received") ? iso(this.meta("operations_received")) : null,
         computed_at: iso(now()), jobs, activity: this.activityIndex().snapshot(now()), pending_workflows_count: pendingRuns.length, pending_workflows_created: queuedHours(pendingRuns), pending_workflows: pendingRuns.slice(0, 50).map(r => ({
           repository: r.repo, run_id: r.id, run_attempt: r.attempt, status: r.status, workflow: r.workflow, observed_at: iso(r.updated), url: `https://github.com/${r.repo}/actions/runs/${r.id}` })),

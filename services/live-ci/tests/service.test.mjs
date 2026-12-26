@@ -1392,6 +1392,25 @@ test("optional enrichment cannot consume more than sixty requests while core rep
 
 });
 
+test('Fleet Facts retain requested labels on reusable workflow builds',async t=>{
+  const r=await runtime(t);
+  const raw={...job(),name:'pr-build / sandboxed-build',labels:['self-hosted','tauceti-fleet-pr-priority']};
+  await r.ingest({run:{...run(),status:'in_progress',conclusion:null},
+    jobs:[{...raw,status:'in_progress',completed_at:null,conclusion:null,steps:[]}]});
+  const sparse={...raw,runner_id:null,steps:[]};
+  await r.ingest({run:run(),jobs:[sparse,{...sparse,id:'201'}]});
+  // A late running event must enrich the second completion without reopening it.
+  await r.ingest({run_id:'100',attempt:1,historical:true,jobs:[{...raw,id:'201',status:'in_progress',
+    labels:['self-hosted','fleet-4fab2fed9a5145f894d066c7bb28ace4'],
+    completed_at:null,conclusion:null,steps:[]}]});
+  const ns=await r.mf.getDurableObjectNamespace('FACTS');
+  const facts=ns.get(ns.idFromName(repo+'/'+date));
+  const result=await (await facts.fetch('https://internal/operations',{method:'POST',body:'{}'})).json();
+  assert.deepEqual(Object.values(result.fleet_pr.priority.starts),[2]);
+  assert.equal(result.fleet_pr.priority.running,0);
+  assert.deepEqual(result.fleet_pr.ordinary.starts,{});
+});
+
 test('pending inventory refreshes older workflows, preserves its filter on splits, and reads short pages',async t=>{
   const key=generateKeyPairSync('rsa',{modulusLength:2048}).privateKey.export({format:'pem',type:'pkcs8'});
   const reads=[];

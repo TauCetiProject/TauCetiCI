@@ -6,6 +6,8 @@ import { build } from "esbuild";
 import { Miniflare, convertV4MiniflareOptions } from "miniflare";
 
 const repo = "TauCetiProject/TauCeti";
+const emptyLane = { running: 0, stale: 0, undated: 0, starts: {}, waits: {} };
+const fleet_pr = { ordinary: emptyLane, priority: emptyLane, unknown: emptyLane };
 const seed = JSON.parse(
   readFileSync("tests/fixtures/operations-queue.frames.json", "utf8"),
 )[0];
@@ -1679,7 +1681,7 @@ test("1000 jobs use existing facts and paginated operations views with distinct 
       fetch: async () => {
         reads++;
         return Response.json({
-          schema: "tauceti.operations.partition/v1",
+          schema: "tauceti.operations.partition/v1", fleet_pr,
           partition,
           revision: 1,
           received_at: new Date(Date.now()).toISOString(),
@@ -2013,7 +2015,7 @@ test("combined large queue, job and host fixture binds exact candidate/run/attem
     get: () => ({
       fetch: async () =>
         Response.json({
-          schema: "tauceti.operations.partition/v1",
+          schema: "tauceti.operations.partition/v1", fleet_pr,
           partition,
           revision: 1,
           received_at: new Date(Date.now()).toISOString(),
@@ -2186,7 +2188,7 @@ test("a facts response over two megabytes is stored as individually bounded job 
     })),
   }));
   const value = {
-    schema: "tauceti.operations.partition/v1",
+    schema: "tauceti.operations.partition/v1", fleet_pr,
     partition,
     revision: 1,
     received_at: new Date(Date.now()).toISOString(),
@@ -2514,7 +2516,7 @@ for (const heldLane of ["facts", "jobs-root"])
             await gate;
           }
           return Response.json({
-            schema: "tauceti.operations.partition/v1",
+            schema: "tauceti.operations.partition/v1", fleet_pr,
             partition,
             revision: 1,
             received_at: new Date(Date.now()).toISOString(),
@@ -2749,7 +2751,7 @@ test("scope withdrawal fences a delayed Facts response instead of repopulating w
         enter();
         await gate;
         return Response.json({
-          schema: "tauceti.operations.partition/v1",
+          schema: "tauceti.operations.partition/v1", fleet_pr,
           partition,
           revision: 1,
           received_at: new Date(Date.now()).toISOString(),
@@ -3386,7 +3388,7 @@ test("completed build history survives a skipped-control burst with honest bound
     get: () => ({
       fetch: async () =>
         Response.json({
-          schema: "tauceti.operations.partition/v1",
+          schema: "tauceti.operations.partition/v1", fleet_pr,
           partition,
           revision: 1,
           received_at: new Date(Date.now()).toISOString(),
@@ -3433,7 +3435,7 @@ test("active saturation and thousands of controls keep bounded build history and
     get: () => ({
       fetch: async () =>
         Response.json({
-          schema: "tauceti.operations.partition/v1",
+          schema: "tauceti.operations.partition/v1", fleet_pr,
           partition,
           revision: 1,
           received_at: new Date(Date.now()).toISOString(),
@@ -3488,7 +3490,7 @@ test("completed cohort exact boundaries and legacy classes preserve truthful tru
     get: () => ({
       fetch: async () =>
         Response.json({
-          schema: "tauceti.operations.partition/v1",
+          schema: "tauceti.operations.partition/v1", fleet_pr,
           partition,
           revision,
           received_at: new Date(Date.now()).toISOString(),
@@ -3867,17 +3869,20 @@ test("pool activity is independent of list cohorts, advances cached windows and 
   const clock=Date.now()/1000, minute=Math.floor(clock/60)*60;
   const scope={running:12,waiting:3,latest_completion:null,oldest_running:null,oldest_waiting:null};
   const activity={complete:true,computed_at:new Date(Date.now()).toISOString(),pools:[{pool:'brett',all:scope,builds:scope,bins:[[minute-3600,1700,2,3,0,0,1600,1,1,0,0]]}]};
-  r.database.prepare('INSERT INTO ops_partitions VALUES (?,?,0,?,?)').run(repo+'/2026-11-06',1,clock,JSON.stringify({jobs:[],activity,pending_workflows:[],received_at:new Date(Date.now()).toISOString()}));
+  r.database.prepare('INSERT INTO ops_partitions VALUES (?,?,0,?,?)').run(repo+'/2026-11-06',1,clock,JSON.stringify({jobs:[],fleet_pr:{...fleet_pr,ordinary:{...emptyLane,starts:{[minute-3600]:5}}},activity,pending_workflows:[],received_at:new Date(Date.now()).toISOString()}));
   r.operations.set('jobs_revision',99); await r.request('/tick'); await r.flush();
   let jobs=r.object(r.manifest().domains.jobs);
+  assert.equal(jobs.pool_activity.fleet_pr.ordinary.started_last_hour,5);
   assert.equal(jobs.pool_activity.pools[0].builds.windows[0].finished,1602);
   assert.equal(jobs.counts.running,0, 'the separately bounded list is not the source for pool counts');
   r.advance(61000); await r.request('/tick'); await r.flush();
   jobs=r.object(r.manifest().domains.jobs);
   assert.equal(jobs.pool_activity.pools[0].builds.windows[0].finished,0);
+  assert.equal(jobs.pool_activity.fleet_pr.ordinary.started_last_hour,0);
   assert.equal(jobs.pool_activity.pools[0].builds.windows[1].finished,1602);
   globalThis.__operationsTestEnv.OPERATIONS_PUBLIC_REPOSITORIES='[]';
   await r.request('/tick'); await r.flush();
+  assert.equal(r.object(r.manifest().domains.jobs).pool_activity.fleet_pr,undefined);
   assert.deepEqual(r.object(r.manifest().domains.jobs).pool_activity.pools,[]);
 });
 
@@ -3887,7 +3892,7 @@ test("upgrade schedules quiet legacy Facts partitions without another GitHub eve
   for(let day=1;day<=3;day++) r.database.prepare('INSERT INTO ops_partitions VALUES (?,?,0,?,?)').run(repo+'/2026-11-0'+day,1,clock-86400*day,JSON.stringify({jobs:[],pending_workflows:[],received_at:new Date((clock-86400*day)*1000).toISOString()}));
   const scope={running:0,waiting:0,waiting_created:[],waiting_references:[],latest_completion:null,oldest_running:null,oldest_waiting:null};
   let calls=0;
-  globalThis.__operationsTestEnv.FACTS={idFromName:id=>id,get:partition=>({fetch:async()=>{calls++;return Response.json({schema:'tauceti.operations.partition/v1',partition,revision:1,received_at:new Date(Date.now()).toISOString(),jobs:[],pending_workflows:[],backlog:{accounting_version:3,pr_builds:{pending:0,queued:0,in_progress:0,stuck:0,unconfirmed:0,oldest_waiting_at:null},other_workflows:{pending:0,queued:0,in_progress:0,stuck:0,unconfirmed:0,oldest_waiting_at:null},waiting_jobs:0,running_jobs:0},activity:{complete:true,computed_at:new Date(Date.now()).toISOString(),pools:[{pool:'github',all:scope,builds:scope,bins:[]}]}});}})};
+  globalThis.__operationsTestEnv.FACTS={idFromName:id=>id,get:partition=>({fetch:async()=>{calls++;return Response.json({schema:'tauceti.operations.partition/v1',fleet_pr,partition,revision:1,received_at:new Date(Date.now()).toISOString(),jobs:[],pending_workflows:[],backlog:{accounting_version:3,pr_builds:{pending:0,queued:0,in_progress:0,stuck:0,unconfirmed:0,oldest_waiting_at:null},other_workflows:{pending:0,queued:0,in_progress:0,stuck:0,unconfirmed:0,oldest_waiting_at:null},waiting_jobs:0,running_jobs:0},activity:{complete:true,computed_at:new Date(Date.now()).toISOString(),pools:[{pool:'github',all:scope,builds:scope,bins:[]}]}});}})};
   const oldRevision=r.operations.get('jobs_revision')||0;
   new Operations(r.ctx);
   assert.equal(r.database.prepare('SELECT count(*) n FROM ops_partitions WHERE pending=1').get().n,3);
@@ -3905,11 +3910,31 @@ test("upgrade schedules quiet legacy Facts partitions without another GitHub eve
 test("upgrade revisits cached activity that predates queued jobs' creation times", async t => {
   const r=runtime(t);await r.send(seed);await r.flush();
   const clock=Date.now()/1000, insert=r.database.prepare('INSERT INTO ops_partitions VALUES (?,?,0,?,?)');
-  const fact=all=>JSON.stringify({jobs:[],pending_workflows:[],backlog:{accounting_version:3},activity:{complete:true,pools:[{pool:'github',all,builds:all,bins:[]}]}});
+  const fact=all=>JSON.stringify({fleet_pr,jobs:[],pending_workflows:[],backlog:{accounting_version:3},activity:{complete:true,pools:[{pool:'github',all,builds:all,bins:[]}]}});
   insert.run(repo+'/2026-11-01',1,clock,fact({running:0,waiting:1}));
   insert.run(repo+'/2026-11-02',1,clock,fact({running:0,waiting:0,waiting_created:[],waiting_references:[]}));
+  const old = JSON.parse(fact({running:0,waiting:0,waiting_created:[],waiting_references:[]}));
+  delete old.fleet_pr;
+  insert.run(repo+'/2026-11-03',1,clock,JSON.stringify(old));
+  insert.run('other/repo/2026-11-03',1,clock,JSON.stringify(old));
   new Operations(r.ctx);
-  assert.deepEqual(r.database.prepare('SELECT name FROM ops_partitions WHERE pending=1').all().map(row=>row.name),[repo+'/2026-11-01']);
+  assert.deepEqual(r.database.prepare('SELECT name FROM ops_partitions WHERE pending=1 ORDER BY name').all().map(row=>row.name),[repo+'/2026-11-01',repo+'/2026-11-03']);
+});
+
+test("incomplete Fleet snapshots are retried without losing cached counts", async t => {
+  const r=runtime(t);await r.send(seed);await r.flush();
+  const partition=repo+'/2026-11-01';
+  r.database.prepare('INSERT INTO ops_partitions VALUES (?,?,1,?,?)').run(partition,1,Date.now()/1000,JSON.stringify({fleet_pr}));
+  globalThis.__operationsTestEnv.FACTS={idFromName:id=>id,get:()=>({fetch:async()=>Response.json({
+    schema:'tauceti.operations.partition/v1',partition,revision:1,jobs:[],pending_workflows:[],
+    fleet_pr:{ordinary:emptyLane}
+  })})};
+  const previous = r.operations.targets().jobs;
+  await r.operations.collectJobs(r.operations.projection('jobs'));
+  assert.notEqual(r.operations.targets().jobs,previous);
+  const row=r.database.prepare('SELECT pending,data FROM ops_partitions WHERE name=?').get(partition);
+  assert.equal(row.pending,1);
+  assert.deepEqual(JSON.parse(row.data).fleet_pr,fleet_pr);
 });
 
 test("a Facts response without queued jobs' creation times is retried as version skew", async t => {
@@ -3917,7 +3942,7 @@ test("a Facts response without queued jobs' creation times is retried as version
   const clock=Date.now()/1000;
   r.database.prepare('INSERT INTO ops_partitions VALUES (?,?,1,?,?)').run(repo+'/2026-11-01',1,clock,JSON.stringify({jobs:[],pending_workflows:[]}));
   const scope={running:0,waiting:0,latest_completion:null,oldest_running:null,oldest_waiting:null};
-  globalThis.__operationsTestEnv.FACTS={idFromName:id=>id,get:partition=>({fetch:async()=>Response.json({schema:'tauceti.operations.partition/v1',partition,revision:1,received_at:new Date().toISOString(),jobs:[],pending_workflows:[],backlog:{accounting_version:3,pr_builds:{pending:0,queued:0,in_progress:0,stuck:0,unconfirmed:0,oldest_waiting_at:null},other_workflows:{pending:0,queued:0,in_progress:0,stuck:0,unconfirmed:0,oldest_waiting_at:null},waiting_jobs:0,running_jobs:0},activity:{complete:true,computed_at:new Date().toISOString(),pools:[{pool:'github',all:scope,builds:scope,bins:[]}]}})})};
+  globalThis.__operationsTestEnv.FACTS={idFromName:id=>id,get:partition=>({fetch:async()=>Response.json({schema:'tauceti.operations.partition/v1',fleet_pr,partition,revision:1,received_at:new Date().toISOString(),jobs:[],pending_workflows:[],backlog:{accounting_version:3,pr_builds:{pending:0,queued:0,in_progress:0,stuck:0,unconfirmed:0,oldest_waiting_at:null},other_workflows:{pending:0,queued:0,in_progress:0,stuck:0,unconfirmed:0,oldest_waiting_at:null},waiting_jobs:0,running_jobs:0},activity:{complete:true,computed_at:new Date().toISOString(),pools:[{pool:'github',all:scope,builds:scope,bins:[]}]}})})};
   await r.request('/tick');await r.flush();
   assert.equal(r.database.prepare('SELECT pending FROM ops_partitions WHERE name=?').get(repo+'/2026-11-01').pending,1);
 });
@@ -3929,7 +3954,7 @@ test("historical activity migration leaves two live source lanes and still advan
  for(let n=1;n<=12;n++)insert.run(repo+'/2026-10-'+String(n).padStart(2,'0'),1,clock-10000+n,JSON.stringify({computed_at:new Date((clock-20000)*1000).toISOString(),pending_workflows:[],activity:{complete:false,pools:[]}}));
  const hot=[repo+'/'+day,repo+'/'+new Date((clock-86400)*1000).toISOString().slice(0,10)];
  for(const partition of hot)insert.run(partition,1,clock,JSON.stringify({computed_at:new Date((clock-100)*1000).toISOString(),pending_workflows:[],activity:{complete:false,pools:[]}}));
- globalThis.__operationsTestEnv.FACTS={idFromName:id=>id,get:partition=>({fetch:async()=>{calls.push(partition);return Response.json({schema:'tauceti.operations.partition/v1',partition,revision:1,jobs:[],pending_workflows:[],computed_at:new Date(Date.now()).toISOString(),activity:{complete:true,pools:[]}});}})};
+ globalThis.__operationsTestEnv.FACTS={idFromName:id=>id,get:partition=>({fetch:async()=>{calls.push(partition);return Response.json({schema:'tauceti.operations.partition/v1',fleet_pr,partition,revision:1,jobs:[],pending_workflows:[],computed_at:new Date(Date.now()).toISOString(),activity:{complete:true,pools:[]}});}})};
  await r.request('/tick');await r.drain();
  assert.equal(calls.length,3);assert.ok(hot.every(p=>calls.includes(p)),'both live sources advance before the historical backlog empties');
  assert.ok(calls.some(p=>p.endsWith('/2026-10-01')),'historical work retains a lane');
@@ -3954,7 +3979,7 @@ test("native internal Facts reads may finish after three seconds without a false
  export class Facts {async fetch(){
    await new Promise(resolve=>setTimeout(resolve,3500));
    const scope={running:1,waiting:0,waiting_created:[],waiting_references:[],latest_completion:null,oldest_running:null,oldest_waiting:null};
-   return Response.json({schema:'tauceti.operations.partition/v1',partition:'${repo}/2026-11-06',revision:1,computed_at:new Date().toISOString(),received_at:new Date().toISOString(),jobs:[],pending_workflows:[],activity:{complete:true,pools:[{pool:'github',all:scope,builds:scope,bins:[]}]}});
+   return Response.json({schema:'tauceti.operations.partition/v1',fleet_pr:${JSON.stringify(fleet_pr)},partition:'${repo}/2026-11-06',revision:1,computed_at:new Date().toISOString(),received_at:new Date().toISOString(),jobs:[],pending_workflows:[],activity:{complete:true,pools:[{pool:'github',all:scope,builds:scope,bins:[]}]}});
  }}
  export default{fetch(request,env){return env.OPERATIONS.get(env.OPERATIONS.idFromName('test')).fetch(request)}};
  `},bundle:true,platform:'browser',format:'esm',external:['cloudflare:workers'],write:false});
@@ -4010,7 +4035,7 @@ test('quiet unresolved workflows precede metric-only migration and retry older F
  r.database.prepare('INSERT INTO ops_partitions VALUES (?,?,1,?,?)').run(unknown,1,clock,JSON.stringify({backlog:{...backlog,other_workflows:{...zero,unconfirmed:3}}}));
  let ready=false;const calls=[];
  globalThis.__operationsTestEnv.FACTS={idFromName:id=>id,get:partition=>({fetch:async()=>{
-  calls.push(partition);return Response.json({schema:'tauceti.operations.partition/v1',partition,revision:1,jobs:[],pending_workflows:[],backlog:{...backlog,accounting_version:partition===unknown&&!ready?2:3}});
+  calls.push(partition);return Response.json({schema:'tauceti.operations.partition/v1',fleet_pr,partition,revision:1,jobs:[],pending_workflows:[],backlog:{...backlog,accounting_version:partition===unknown&&!ready?2:3}});
  }})};
  await r.operations.collectJobs(r.operations.projection('jobs'));
  assert.equal(calls[0],unknown,'unresolved workflow accounting comes before older metric-only sources');

@@ -395,6 +395,19 @@ Success, failure (including timeout), cancellation, skip and other outcomes stay
 separate. Counts cover retained observations, not an assertion of full GitHub
 inventory. Raw fact retirement removes the corresponding index records.
 
+The jobs report also exposes `pool_activity.fleet_pr` for TauCeti's
+`pr-build.yml` pull request `sandboxed-build` jobs. Requested labels
+`tauceti-fleet-pr` and `tauceti-fleet-pr-priority` select `ordinary` and
+`priority`. Ambiguous or unidentified jobs appear under `unknown`; other
+known platforms and estimated jobs are excluded. Each group reports running,
+waiting, cumulative waits of at least 1/4/6 hours, the oldest known live
+creation time, undated waits, stale waits and assigned starts in the last
+complete 60 minutes (including jobs already finished). Age thresholds and
+starts advance at whole minutes through the reported UTC boundary. Stale
+waits follow the same whole-hour rule as pool activity. Missing observations
+or failed refreshes set `partial`. These counts can highlight unequal waits;
+they do not identify which runner could have served a job.
+
 Queue batches may include a boolean `sealed` independently of `state`: `open` with
 `sealed: true` denotes the fixed-membership successor being prepared behind the head.
 The optional numeric `settings.sealed_successor_min_members` reports its size threshold

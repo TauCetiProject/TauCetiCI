@@ -1,5 +1,6 @@
 /** Prepared operations publication. Public GETs never enter this object. */
 import { historyFrame } from "./operations-history";
+import { FLEET_REPO, mergeFleet, validFleetSnapshot } from "./operations-fleet";
 import { mergeActivity, staleAt, STALE_WAITING_SECONDS } from "./operations-activity";
 import { mergeBacklogs } from "./operations-backlog";
 import { hostFrame, publicHosts, retainHostFacts } from "./operations-hosts";
@@ -165,6 +166,7 @@ export class Operations {
       // when there is nothing to migrate.
       const condition = `pending=0 AND data IS NOT NULL AND
           (json_type(data,'$.activity') IS NULL OR json_extract(data,'$.backlog.accounting_version') IS NOT 3
+            OR (name GLOB '${FLEET_REPO}/*' AND json_type(data,'$.fleet_pr.ordinary') IS NOT 'object')
             OR (json_array_length(data,'$.activity.pools') > 0
               AND json_type(data,'$.activity.pools[0].all.waiting_references') IS NULL))`;
       const legacy = this.sql
@@ -1394,6 +1396,7 @@ export class Operations {
             value.schema !== "tauceti.operations.partition/v1" ||
             value.partition !== p.name ||
             (value.backlog && value.backlog.accounting_version !== 3) ||
+            (p.name.startsWith(FLEET_REPO + "/") && !validFleetSnapshot(value.fleet_pr)) ||
             (value.activity && (!Array.isArray(value.activity.pools) || value.activity.pools.some((pool: any) => [pool.all, pool.builds].some((scope: any) =>
               !Array.isArray(scope?.waiting_created) || !Array.isArray(scope?.waiting_references)))))
           )
@@ -1480,6 +1483,8 @@ export class Operations {
             "facts_observation_unavailable",
           );
           this.set("revision", (this.get("revision") || 0) + 1);
+          // A first failed refresh changes the coverage of cached observations.
+          if (failures === 1) this.set("jobs_revision", (this.get("jobs_revision") || 0) + 1);
           console.warn("operations: partition observation unavailable");
         }
       }),
@@ -2014,13 +2019,20 @@ export class Operations {
           `SELECT p.name,p.data,p.pending,CASE WHEN f.failures>0 THEN 1 ELSE 0 END failing FROM ops_partitions p
            LEFT JOIN ops_failures f ON f.kind='partition' AND f.id=p.name`).toArray()
           .filter(p=>projection.repositories.includes(p.name.split("/").slice(0,2).join("/")));
-        const facts = sources.flatMap(p=>p.data?[JSON.parse(p.data)]:[]);
+        const observed = sources.map(p => ({ ...p, fact: p.data ? JSON.parse(p.data) : undefined }));
+        const facts = observed.flatMap(p => p.fact ? [p.fact] : []);
+        const fleet = observed.filter(p => p.name.startsWith(FLEET_REPO + "/"));
         // Cached activity from before queued jobs' creation times cannot be
         // classified by this clock: partial until its partition is recollected.
         const legacy = (f: any) => Array.isArray(f.activity?.pools) && f.activity.pools.some((pool: any) =>
           [pool.all, pool.builds].some((scope: any) => !Array.isArray(scope?.waiting_created) || !Array.isArray(scope?.waiting_references)));
-        return mergeActivity(facts,now(),
-          sources.some(p=>!p.data || (p.pending && p.failing)) || facts.some(legacy));
+        const clock = now();
+        return {
+          ...mergeActivity(facts, clock, sources.some(p=>!p.data || (p.pending && p.failing)) || facts.some(legacy)),
+          fleet_pr: projection.repositories.includes(FLEET_REPO)
+            ? mergeFleet(fleet.map(p => p.fact?.fleet_pr), clock, fleet.some(p => p.pending && p.failing))
+            : undefined,
+        };
       })(),
       backlog: (() => {
         const sources = this.sql.exec<{name:string;data:string|null;pending:number}>(
@@ -2146,7 +2158,7 @@ export class Operations {
     const source = this.source(this.get("queue_source") || "");
     return {
       queue: source?.snapshot ? "3/" + source.snapshot : "unavailable",
-      jobs: "5/" + (this.get("jobs_revision") || 0) + "/" + (this.sql.exec("SELECT 1 FROM ops_partitions LIMIT 1").toArray().length ? Math.floor(now() / 60) : 0),
+      jobs: "6/" + (this.get("jobs_revision") || 0) + "/" + (this.sql.exec("SELECT 1 FROM ops_partitions LIMIT 1").toArray().length ? Math.floor(now() / 60) : 0),
       hosts: canonical({
         bridge: this.get("hosts")?.source || null,
         pushed: this.sql
