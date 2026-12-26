@@ -15,6 +15,11 @@ from pathlib import Path
 import sqlite3
 import statistics
 
+if __package__:
+    from .build_jobs import BUILD_NAMES
+else:
+    from build_jobs import BUILD_NAMES
+
 SCHEMA = "tauceti-ci.advisory-replay/v1"
 
 
@@ -78,8 +83,8 @@ def calibration(db, cutoff):
         JOIN run_attempts a ON a.repo=r.repo AND a.run_id=r.run_id AND a.run_attempt=r.run_attempt
         JOIN jobs j ON j.repo=r.repo AND j.run_id=r.run_id AND j.run_attempt=r.run_attempt
         LEFT JOIN telemetry t ON t.repo=r.repo AND t.run_id=r.run_id
-        WHERE m.repo='TauCeti' AND m.engine='bors' AND j.name='sandboxed-build'
-          AND r.updated_at<=? ORDER BY r.updated_at,r.run_id""", (cutoff,))
+        WHERE m.repo='TauCeti' AND m.engine='bors' AND j.name IN (?, ?)
+          AND r.updated_at<=? ORDER BY r.updated_at,r.run_id""", (*BUILD_NAMES, cutoff))
     per_head = []
     runners = set()
     for run, at, conclusion, cohort, seconds, build, members, size, kind in rows:

@@ -174,6 +174,9 @@ class CaptureTests(unittest.TestCase):
             self.db.execute("INSERT INTO jobs(repo,run_id,job_id,run_attempt,name,run_s) VALUES ('TauCeti',?,?,1,'sandboxed-build',?)", (n, n, 100 + 10*n))
             self.db.execute("INSERT INTO merge_builds(repo,run_id,engine,members_json) VALUES ('TauCeti',?,'bors','[{\"pr\":1}]')", (n,))
             self.db.execute("INSERT INTO telemetry(repo,run_id,build_json) VALUES ('TauCeti',?,?)", (n, json.dumps({"jobs_by_verb": {"Built": n}})))
+        self.db.execute("UPDATE jobs SET name='pr-build / sandboxed-build' WHERE run_id=2")
+        self.db.execute("INSERT INTO jobs(repo,run_id,job_id,run_attempt,name,run_s) "
+                        "VALUES ('TauCeti',2,9,1,'other / sandboxed-build',900)")
         model, evidence = calibration(self.db, "2026-10-14T00:00:00Z")
         self.assertEqual(evidence["run_ids"], [1, 2, 3])
         self.assertFalse(evidence["fallback"])

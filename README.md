@@ -52,7 +52,7 @@ A SQLite database can be rebuilt explicitly and published as `ci.sqlite.gz` on t
 ```bash
 gh release download db -R TauCetiProject/TauCetiCI -p ci.sqlite.gz && gunzip ci.sqlite.gz
 sqlite3 ci.sqlite "SELECT runner_kind, COUNT(*), AVG(wait_s), AVG(run_s)
-                   FROM jobs WHERE name = 'sandboxed-build' GROUP BY 1"
+                   FROM jobs WHERE name IN ('sandboxed-build', 'pr-build / sandboxed-build') GROUP BY 1"
 ```
 
 Or build it locally from a checkout with `python3 -m collector.build_db` (writes `db/ci.sqlite`).

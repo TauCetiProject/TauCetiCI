@@ -19,9 +19,15 @@ import sqlite3
 from collections import defaultdict
 from pathlib import Path
 
+if __package__:
+    from .build_jobs import BUILD_NAMES
+    from .replay import report_section
+else:
+    from build_jobs import BUILD_NAMES
+    from replay import report_section
+
 ROOT = Path(__file__).resolve().parent.parent
 PR_BUILD = ".github/workflows/pr-build.yml"
-BUILD = "sandboxed-build"
 UTC = dt.timezone.utc
 
 
@@ -495,13 +501,13 @@ class Report:
 
     # --- 1. base failure rates ----------------------------------------------------------------
 
-    def failure_rates(self):
+    def failure_rates(self) -> float | None:
         self.h("1. How often PR builds fail, and why")
         rows = self.db.execute(f"""
             SELECT r.run_id, r.pr, r.head_sha, r.diff_additions, j.conclusion, j.failure_class, j.created_at
             FROM runs r JOIN jobs j USING (repo, run_id)
-            WHERE r.workflow = '{PR_BUILD}' AND r.trigger = 'pr' AND j.name = '{BUILD}'
-              AND j.conclusion IN ('success', 'failure')""").fetchall()
+            WHERE r.workflow = '{PR_BUILD}' AND r.trigger = 'pr' AND j.name IN (?, ?)
+              AND j.conclusion IN ('success', 'failure')""", BUILD_NAMES).fetchall()
         n = len(rows)
         failed = [r for r in rows if r[4] == "failure"]
         self.p(f"PR builds that finished: {n}. Failure rate: {pct(len(failed), n)}.")
@@ -532,6 +538,8 @@ class Report:
                f"same commit passed in {pct(flaky, retried)}. That is the rate at which a failure is not "
                f"the change's fault (infrastructure, a flaky test, a timeout).")
 
+        return len(failed) / n if n else None
+
     # --- 2. rebase risk ----------------------------------------------------------------------
 
     def main_index(self) -> dict[str, int]:
@@ -544,9 +552,9 @@ class Report:
         rows = self.db.execute(f"""
             SELECT r.pr, r.created_at, r.patch_fingerprint, r.merge_base, j.conclusion
             FROM runs r JOIN jobs j USING (repo, run_id)
-            WHERE r.workflow = '{PR_BUILD}' AND r.trigger = 'pr' AND j.name = '{BUILD}'
+            WHERE r.workflow = '{PR_BUILD}' AND r.trigger = 'pr' AND j.name IN (?, ?)
               AND j.conclusion IN ('success', 'failure') AND r.pr IS NOT NULL
-            ORDER BY r.pr, r.created_at""").fetchall()
+            ORDER BY r.pr, r.created_at""", BUILD_NAMES).fetchall()
         by_pr = defaultdict(list)
         for r in rows:
             by_pr[r[0]].append(r)
@@ -632,13 +640,13 @@ class Report:
         mins = self.db.execute("""
             SELECT SUM(j.run_s) / 60 FROM runs r JOIN jobs j USING (repo, run_id)
             WHERE r.trigger = 'merge_queue' AND r.ahead_failed = 1 AND r.conclusion = 'failure'
-              AND j.name = 'sandboxed-build'""").fetchone()[0] or 0
+              AND j.name IN (?, ?)""", BUILD_NAMES).fetchone()[0] or 0
         self.p(f"\nCascade failures: {casc} builds, {mins:.0f} Namespace build-minutes, each spent on a "
                "group already doomed by a failure ahead of it.")
         durations = [r[0] / 60 for r in self.db.execute("""
             SELECT j.run_s FROM runs r JOIN jobs j USING (repo, run_id)
-            WHERE r.trigger = 'merge_queue' AND j.name = 'sandboxed-build' AND j.conclusion = 'success'
-              AND j.run_s IS NOT NULL""")]
+            WHERE r.trigger = 'merge_queue' AND j.name IN (?, ?) AND j.conclusion = 'success'
+              AND j.run_s IS NOT NULL""", BUILD_NAMES)]
         # Arrival rate from complete days of merge-queue data only: coverage has gaps.
         per_day = [n for (n,) in self.db.execute("""
             SELECT COUNT(*) FROM runs WHERE trigger = 'merge_queue' AND landed = 1
@@ -727,8 +735,8 @@ class Report:
                 fixed.append(sum(v for k, v in ph.items() if k != "build") / 60)
         steps = self.db.execute(f"""
             SELECT s.name, s.run_s FROM steps s JOIN jobs j USING (job_id) JOIN runs r USING (repo, run_id)
-            WHERE r.workflow = '{PR_BUILD}' AND r.trigger = 'pr' AND j.name = '{BUILD}' AND j.conclusion = 'success'
-            """).fetchall()
+            WHERE r.workflow = '{PR_BUILD}' AND r.trigger = 'pr' AND j.name IN (?, ?) AND j.conclusion = 'success'
+            """, BUILD_NAMES).fetchall()
         job_total = defaultdict(float)
         outside = sum(s for n, s in steps if s and "Build exact candidate" not in n)
         inside = sum(s for n, s in steps if s and "Build exact candidate" in n)
@@ -860,19 +868,15 @@ def main(argv=None):
     r.parts.append(f"# TauCeti CI: modelling report\n\nGenerated {dt.datetime.now(UTC):%Y-%m-%d %H:%M} UTC by "
                    "`analysis/report.py` from the TauCetiCI database. Intervals are 95% Wilson intervals.\n")
     r.coverage()
-    r.failure_rates()
+    failure_rate = r.failure_rates()
     r.rebase_risk()
     params = r.queue()
     r.simulate(params)
     r.capacity()
     r.merge_backends()
     r.resources()
-    from .replay import report_section
     r.parts.append(report_section(db))
-    n, k = db.execute(f"""SELECT COUNT(*), SUM(j.conclusion = 'failure') FROM runs r JOIN jobs j USING (repo, run_id)
-                          WHERE r.workflow = '{PR_BUILD}' AND r.trigger = 'pr' AND j.name = '{BUILD}'
-                            AND j.conclusion IN ('success', 'failure')""").fetchone()
-    r.batched_pr_builds((k or 0) / n if n else 0.1)
+    r.batched_pr_builds(failure_rate if failure_rate is not None else 0.1)
     Path(args.out).write_text("\n".join(r.parts))
     print(args.out)
 
