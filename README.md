@@ -128,6 +128,46 @@ GitHub-hosted runner capacity, merge-queue settings (by simulation) and the econ
 PR builds, from the database. The manual publish workflow regenerates it with the database, as the `db`
 release's `REPORT.md`.
 
+### Fleet disconnects
+
+`analysis.runner_loss` reports bursts on a Fleet machine prefix from saved GitHub Actions
+job pages. This operator diagnostic runs separately from collection and publication.
+Use completed TauCeti PR runs from a common time window. For example, with a list of run IDs
+in `runs.txt`, collect the latest attempt once per run and allow at most 30 annotation requests:
+
+```sh
+jobs=$(mktemp -d) || exit 1
+while IFS= read -r run || [ -n "$run" ]; do
+  case "$run" in ''|*[!0-9]*) exit 1 ;; esac
+  gh api --paginate --slurp "repos/TauCetiProject/TauCeti/actions/runs/$run/jobs?per_page=100" > "$jobs/$run.json" || exit 1
+done < runs.txt
+python3 -m analysis.runner_loss "$jobs"/*.json --max-lookups 30 > report.json
+```
+
+By default the command is offline. For replay, pass `--annotations checks.json`, a JSON
+object mapping decimal check run IDs to their REST annotation arrays. Supply original,
+trusted pages only. For each check, supply all annotations in one flat array or the
+first page requested with `?per_page=100`. A shorter page is treated as complete,
+so a default 30-item page can hide later evidence. The optional lookup budget covers additional one-page reads (100 annotations
+each) via `gh api` for failed jobs. Missing evidence, failed requests and possibly truncated
+negative results count as unknown. Each job needs the exact GitHub self-hosted disconnect
+failure annotation at `.github` line 1. This signature is diagnostic evidence, not proof of
+an outage or a trusted signal to retry or suspend a machine.
+
+The report includes terminal ordinary PR sandbox jobs with recognized workflow titles,
+timestamps and Fleet names. It groups by the 12 hexadecimal digits after `fleet-`, counts
+each job ID once and excludes conflicting terminal snapshots. A burst starts at the earliest
+loss with at least three distinct runner instances within 120 seconds inclusive. It takes
+all losses through that window and resumes after it. Elapsed runner seconds sum valid
+start-to-completion intervals of matching jobs, including any reporting delay.
+Each burst counts observed completed PR jobs on that prefix with
+`start < first loss <= completion`. It also links the first observed successful completion
+strictly after its last loss on that prefix, if any. This can be another PR or a job
+already running during the burst. It does not show that affected PRs recovered.
+The results cover the supplied pages only. Samples of failed runs cannot estimate a host's
+failure rate. Include all attempts for historical comparisons and avoid splitting windows
+at file or day boundaries. A dispatch title identifies the PR but does not bind its commit.
+
 ## Merge backend experiments
 
 The collector also reads the minute observations archived by the hosted bors Worker.
