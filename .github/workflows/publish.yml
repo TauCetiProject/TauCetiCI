@@ -23,7 +23,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: TauCetiProject/TauCetiTools
-          ref: d8e2e8c833a88271855fcdceaff1cb068061d17a
+          ref: 52c150d05413cabee607cdede130497a82bdba1c
           path: .tauceti-tools
           persist-credentials: false
       - name: Use the shared collector

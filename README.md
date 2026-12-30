@@ -414,7 +414,7 @@ The `collector` modules are entrypoints for the existing commands; this reposito
 analysis and publication. For local collection, install the version pinned in the workflows:
 
 ```sh
-python3 -m pip install 'tauceti-tools @ git+https://github.com/TauCetiProject/TauCetiTools@d8e2e8c833a88271855fcdceaff1cb068061d17a'
+python3 -m pip install 'tauceti-tools @ git+https://github.com/TauCetiProject/TauCetiTools@52c150d05413cabee607cdede130497a82bdba1c'
 ```
 
 Downstream repository names and optional Bors observations come from the canonical project
