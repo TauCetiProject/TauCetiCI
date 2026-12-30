@@ -4,9 +4,9 @@ import pathlib
 import sqlite3
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
-from collector import build_db, classify
+from collector import build_db, classify, collect
 
 
 BUILD = "Build exact candidate under bwrap with workflow-pinned audits, offline"
@@ -105,3 +105,36 @@ class ClassifierTests(unittest.TestCase):
                 self.assertEqual(db.execute("SELECT excerpt FROM jobs WHERE job_id=10").fetchone()[0],
                                  "\n".join(job["failure"]["excerpt"]))
         self.assertEqual(record, original)
+
+    def test_split_phase_logs_reach_the_database_with_their_class(self):
+        # Not covered: at the pinned Tools commit a duplicate, axiom, module-system, long-line, header
+        # or cache-staging failure is classed lean-error.
+        started, completed = "2026-12-29T11:00:10Z", "2026-12-29T11:00:20Z"
+        jobs = []
+        for job_id, (step, diagnostic) in enumerate([
+            ("Environment lint under bwrap", "LINT-ENV: FAIL — 1 new violation(s)"),
+            ("Style lint under bwrap", "error: found 1 new style error(s)! Try `lake exe lint-style --fix`"),
+        ], start=1):
+            job = {"id": job_id, "name": "pr-build / sandboxed-build", "conclusion": "failure", "steps": [
+                {"n": 1, "name": step, "conclusion": "failure",
+                 "started_at": started, "completed_at": completed}]}
+            gh = Mock()
+            gh.text.return_value = "\n".join([
+                "2026-12-29T11:00:05.0Z error: Lean exited with code 137",  # an earlier step
+                f"2026-12-29T11:00:15.0Z {diagnostic}",
+            ])
+            jobs.append({**job, "failure": collect.Enricher(gh, "TauCeti").failure(job)})
+        record = {"repo": "TauCeti", "run_id": 1, "run_attempt": 1,
+                  "event": "pull_request_target", "trigger": "pr", "head_sha": "a" * 40,
+                  "workflow": ".github/workflows/pr-build.yml", "conclusion": "failure",
+                  "created_at": "2026-12-29T11:00:00Z", "jobs": jobs}
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            with patch.object(build_db, "ROOT", root), \
+                    patch.object(build_db, "RECORDS", root / "records"), \
+                    patch.object(build_db, "records", side_effect=lambda kind: iter(
+                        [record] if kind == "runs" else [])):
+                build_db.build(root / "ci.sqlite")
+            with closing(sqlite3.connect(root / "ci.sqlite")) as db:
+                self.assertEqual(db.execute("SELECT job_id,failure_class FROM jobs ORDER BY job_id")
+                                 .fetchall(), [(1, "lint-env"), (2, "lint-style")])

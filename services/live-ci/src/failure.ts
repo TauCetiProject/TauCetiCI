@@ -8,7 +8,7 @@ export function classify(
     return undefined;
   if (conclusion === "cancelled") return "cancelled";
   if (conclusion === "timed_out") return "timeout";
-  if (/Build exact candidate|lake build|^Build$/.test(step)) {
+  if (/Build exact candidate|under bwrap|lake build|^Build$/.test(step)) {
     const rules: [string, RegExp][] = [
       [
         "process-killed",
