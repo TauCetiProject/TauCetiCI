@@ -295,7 +295,26 @@ test("failure categories match the existing Python classifier", async () => {
     ["failure", "Build exact candidate", null],
     ["timed_out", "Build", []],
     ["failure", "Build", ["✔ Built KilledByRank"]],
+    ["failure", "Reject option overrides and heartbeat instrumentation", null],
   ];
+  const phases = [
+    "Build exact candidate under bwrap, offline",
+    "Audit the candidate under bwrap (duplicates, axioms)",
+    "Check the module system under bwrap",
+    "Environment lint under bwrap",
+    "Style lint under bwrap",
+    "Record declaration names and stage cache outputs under bwrap",
+  ];
+  const logs = [
+    null,
+    [],
+    ["LINT-ENV: FAIL — 1 new violation(s)"],
+    ["error: found 1 new style error(s)! Try `lake exe lint-style --fix`"],
+    ["error: Lean exited with code 137"],
+    ["error: failed to stage .lake/outputs.jsonl"],
+  ];
+  for (const step of phases)
+    for (const lines of logs) cases.push(["failure", step, lines]);
   const reference = spawnSync(
     "python3",
     [
