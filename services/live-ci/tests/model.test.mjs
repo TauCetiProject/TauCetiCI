@@ -295,6 +295,7 @@ test("failure categories match the existing Python classifier", async () => {
     ["failure", "Build exact candidate", null],
     ["timed_out", "Build", []],
     ["failure", "Build", ["✔ Built KilledByRank"]],
+    ["failure", "Reject option overrides and heartbeat instrumentation", null],
   ];
   const phases = [
     "Build exact candidate under bwrap, offline",

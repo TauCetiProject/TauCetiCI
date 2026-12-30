@@ -1,4 +1,4 @@
-/** Same ordered v2 categories as collector/classify.py; excerpt text is statistics only. */
+/** Same ordered v4 categories as collector/classify.py; excerpt text is statistics only. */
 export function classify(
   conclusion: string | null,
   step: string,
@@ -8,7 +8,8 @@ export function classify(
     return undefined;
   if (conclusion === "cancelled") return "cancelled";
   if (conclusion === "timed_out") return "timeout";
-  if (/Build exact candidate|under bwrap|lake build|^Build$/.test(step)) {
+  const build = /Build exact candidate|lake build|^Build$/.test(step);
+  if (build || step.includes("under bwrap")) {
     const rules: [string, RegExp][] = [
       [
         "process-killed",
@@ -33,12 +34,16 @@ export function classify(
         )
       )
         return name;
-    return lines === null ? "build-unknown" : "lean-error";
+    if (build) return lines === null ? "build-unknown" : "lean-error";
   }
   for (const [name, pattern] of [
     ["infra-report", /^Report|^Post /],
+    ["policy", /^Reject option overrides and heartbeat instrumentation$/],
     ["policy", /guard|Scope|shim|Attest|Validate the Lake-pin|Normalise|bump/],
     ["dot-notation", /Dot-notation/],
+    ["lint-style", /^Style lint under bwrap/],
+    ["lint-env", /^Environment lint under bwrap/],
+    ["audit-module-system", /^Check the module system under bwrap/],
     [
       "toolchain-incompat",
       /Build the trusted environment-lint driver|watchdog toolchain/,

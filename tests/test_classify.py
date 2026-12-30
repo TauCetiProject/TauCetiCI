@@ -107,14 +107,23 @@ class ClassifierTests(unittest.TestCase):
         self.assertEqual(record, original)
 
     def test_split_phase_logs_reach_the_database_with_their_class(self):
-        # Not covered: at the pinned Tools commit a duplicate, axiom, module-system, long-line, header
-        # or cache-staging failure is classed lean-error.
         started, completed = "2026-12-29T11:00:10Z", "2026-12-29T11:00:20Z"
+        cases = [
+            ("Environment lint under bwrap", "LINT-ENV: FAIL — 1 new violation(s)", "lint-env"),
+            ("Style lint under bwrap",
+             "error: found 1 new style error(s)! Try `lake exe lint-style --fix`", "lint-style"),
+            ("Style lint under bwrap",
+             "TauCeti/A.lean:631: line has 105 characters, more than 100", "lint-style"),
+            ("Check the module system under bwrap",
+             "module-system: 1 of 9 TauCeti module(s) do not opt into the module system:",
+             "audit-module-system"),
+            ("Audit the candidate under bwrap (duplicates, axioms)",
+             "duplicate-declarations: TauCeti.a is declared in both TauCeti.A and TauCeti.B", "other"),
+            ("Record declaration names and stage cache outputs under bwrap",
+             "error: failed to stage .lake/outputs.jsonl", "infra-cache"),
+        ]
         jobs = []
-        for job_id, (step, diagnostic) in enumerate([
-            ("Environment lint under bwrap", "LINT-ENV: FAIL — 1 new violation(s)"),
-            ("Style lint under bwrap", "error: found 1 new style error(s)! Try `lake exe lint-style --fix`"),
-        ], start=1):
+        for job_id, (step, diagnostic, _) in enumerate(cases, start=1):
             job = {"id": job_id, "name": "pr-build / sandboxed-build", "conclusion": "failure", "steps": [
                 {"n": 1, "name": step, "conclusion": "failure",
                  "started_at": started, "completed_at": completed}]}
@@ -137,4 +146,4 @@ class ClassifierTests(unittest.TestCase):
                 build_db.build(root / "ci.sqlite")
             with closing(sqlite3.connect(root / "ci.sqlite")) as db:
                 self.assertEqual(db.execute("SELECT job_id,failure_class FROM jobs ORDER BY job_id")
-                                 .fetchall(), [(1, "lint-env"), (2, "lint-style")])
+                                 .fetchall(), [(i, expected) for i, (*_, expected) in enumerate(cases, start=1)])
